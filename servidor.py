@@ -1,31 +1,36 @@
 #!/usr/bin/env python3
-"""Servidor do CEP remoto em malha fechada.
+"""Servidor do CEP remoto em malha fechada (Projeto II: CEP completo num SBC, como o Raspberry Pi).
 
 O ESP32 (ou o simulador) envia cada subgrupo medido por HTTP; o servidor roda o CEP do
 pacote cep (calibração da X-barra e R, regras de alerta) e responde com o PWM que o
-microcontrolador deve aplicar. Usa só a biblioteca padrão do Python, sem pacotes extras.
+microcontrolador deve aplicar e com os comandos pedidos pelo site (ventoinha e parada).
+Usa só a biblioteca padrão do Python, sem pacotes extras.
 
 Uso:
     python servidor.py                         alvo 35 °C, especificação 32 a 38 °C, porta 8000
-    python servidor.py --alvo 40 --lse 43 --lie 37 --porta 8080
+    python servidor.py --alvo 40 --lse 43 --lie 37 --porta 8080 --codigo 4321
+    python servidor.py --modo ruido            Cardputer medindo o ruído ambiente (alarmes, sem PWM)
 
 Rotas:
-    POST /medicoes   {"subgrupo": [35.1, 35.0, 34.9, 35.2, 35.0], "pwm": 120}  -> decisão em JSON
+    GET  /           painel em tempo real: leitura, cartas X-barra e R, ações na planta
     GET  /estado     estado da malha em JSON
-    GET  /           painel que se atualiza sozinho (abra no navegador)
-    GET  /relatorio  acrescenta o acompanhamento e os ajustes ao relatório PDF
+    POST /medicoes   {"subgrupo": [35.1, 35.0, 34.9, 35.2, 35.0], "pwm": 120}  -> decisão em JSON
+    POST /acao       acao=ventoinha|parada|recalibrar, valor=1|0, codigo=...   -> ação na planta
+                     (no modo ruido: acao=aviso|silenciar|pausa|recalibrar)
+    GET  /relatorio  acrescenta o acompanhamento, os ajustes e as ações ao relatório PDF
 """
 
 from __future__ import annotations
 
 import argparse
-import html
 import json
+import signal
 import socket
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import parse_qs
 
 RAIZ = Path(__file__).resolve().parent
 sys.path.insert(0, str(RAIZ))
@@ -35,6 +40,7 @@ from cep.processamento import Sessao  # noqa: E402
 from cep.util import fmt  # noqa: E402
 
 TAMANHO_MAXIMO = 64 * 1024
+PAINEL = (RAIZ / "cep" / "painel.html").read_text(encoding="utf-8")
 
 
 class Manipulador(BaseHTTPRequestHandler):
@@ -58,6 +64,22 @@ class Manipulador(BaseHTTPRequestHandler):
         if self.server.verboso:
             super().log_message(formato, *args)
 
+    def _corpo(self) -> Dict[str, Any]:
+        """Lê o corpo como JSON ou como formulário (a página envia formulário)."""
+        try:
+            tamanho = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            tamanho = -1
+        if not 0 < tamanho <= TAMANHO_MAXIMO:
+            raise ValueError("Corpo vazio ou grande demais.")
+        texto = self.rfile.read(tamanho).decode("utf-8")
+        if "json" in self.headers.get("Content-Type", "") or texto.lstrip().startswith("{"):
+            dados = json.loads(texto)
+            if not isinstance(dados, dict):
+                raise ValueError("O corpo precisa ser um objeto JSON.")
+            return dados
+        return {chave: valores[-1] for chave, valores in parse_qs(texto).items()}
+
     # --- rotas ---------------------------------------------------------------------
     def do_GET(self) -> None:
         rota = self.path.split("?")[0].rstrip("/") or "/"
@@ -67,26 +89,23 @@ class Manipulador(BaseHTTPRequestHandler):
             pdf = self.server.gerar_relatorio()
             self._json(200, {"pdf": pdf})
         elif rota == "/":
-            self._enviar(200, painel(self.server.malha.estado()).encode("utf-8"), "text/html; charset=utf-8")
+            self._enviar(200, PAINEL.encode("utf-8"), "text/html; charset=utf-8")
         else:
-            self._json(404, {"erro": f"Rota {rota} não existe. Use /, /estado, /relatorio ou POST /medicoes."})
+            self._json(404, {"erro": f"Rota {rota} não existe. Use /, /estado, /relatorio, POST /medicoes "
+                                     "ou POST /acao."})
 
     def do_POST(self) -> None:
         rota = self.path.split("?")[0].rstrip("/")
-        if rota != "/medicoes":
-            self._json(404, {"erro": "Envie as medições para POST /medicoes."})
-            return
+        if rota == "/medicoes":
+            self._medicoes()
+        elif rota == "/acao":
+            self._acao()
+        else:
+            self._json(404, {"erro": "Use POST /medicoes (ESP32) ou POST /acao (site)."})
+
+    def _medicoes(self) -> None:
         try:
-            tamanho = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            tamanho = -1
-        if not 0 < tamanho <= TAMANHO_MAXIMO:
-            self._json(400, {"erro": "Corpo vazio ou grande demais."})
-            return
-        try:
-            dados = json.loads(self.rfile.read(tamanho).decode("utf-8"))
-            if not isinstance(dados, dict):
-                raise ValueError("O corpo precisa ser um objeto JSON.")
+            dados = self._corpo()
             subgrupo = dados.get("subgrupo", dados.get("Data"))
             if not isinstance(subgrupo, list):
                 raise ValueError('Campo "subgrupo" ausente: envie {"subgrupo": [medições], "pwm": valor}.')
@@ -98,17 +117,39 @@ class Manipulador(BaseHTTPRequestHandler):
             self._json(500, {"erro": f"Falha ao processar o subgrupo: {erro}"})
             return
         self.server.mostrar(decisao)
-        self._json(200, decisao.resposta(self.server.malha.limites()))
+        self._json(200, self.server.malha.resposta(decisao))
+
+    def _acao(self) -> None:
+        try:
+            dados = self._corpo()
+        except (ValueError, UnicodeDecodeError) as erro:
+            self._json(400, {"ok": False, "mensagem": str(erro)})
+            return
+        if str(dados.get("codigo", "")) != self.server.codigo:
+            self._json(403, {"ok": False, "mensagem": "Código incorreto."})
+            return
+        valor = dados.get("valor")
+        if valor is not None:
+            valor = str(valor).lower() in ("1", "true", "sim", "on")
+        try:
+            mensagem = self.server.malha.acionar(str(dados.get("acao", "")), valor)
+        except ValueError as erro:
+            self._json(400, {"ok": False, "mensagem": str(erro)})
+            return
+        if not self.server.silencioso:
+            print(f">> Ação pelo site: {mensagem}", flush=True)
+        self._json(200, {"ok": True, "mensagem": mensagem})
 
 
 class ServidorCEP(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, endereco, malha: MalhaCEP, sessao: Sessao, verboso: bool = False):
+    def __init__(self, endereco, malha: MalhaCEP, sessao: Sessao, verboso: bool = False, codigo: str = "2026"):
         super().__init__(endereco, Manipulador)
         self.malha = malha
         self.sessao = sessao
         self.verboso = verboso
+        self.codigo = str(codigo)
         self.silencioso = False
 
     def mostrar(self, d) -> None:
@@ -119,109 +160,19 @@ class ServidorCEP(ThreadingHTTPServer):
               f"{d.motivo}", flush=True)
 
     def gerar_relatorio(self) -> Optional[str]:
-        with self.malha._trava:
-            return registrar_no_relatorio(self.malha, self.sessao)
+        # O relatório sai de uma cópia: enquanto os gráficos e o PDF são gerados, o servidor
+        # continua respondendo ao microcontrolador normalmente.
+        copia = self.malha.copia_para_relatorio()
+        with self.malha.trava_relatorio:
+            return registrar_no_relatorio(copia, self.sessao)
 
 
 def criar_servidor(host: str, porta: int, config: Configuracao, pasta_saida, verboso: bool = False,
-                   silencioso: bool = True) -> ServidorCEP:
+                   silencioso: bool = True, codigo: str = "2026") -> ServidorCEP:
     sessao = Sessao(Path(pasta_saida))
-    servidor = ServidorCEP((host, porta), MalhaCEP(config, sessao=sessao), sessao, verboso)
+    servidor = ServidorCEP((host, porta), MalhaCEP(config, sessao=sessao), sessao, verboso, codigo)
     servidor.silencioso = silencioso
     return servidor
-
-
-# ----------------------------------------------------------------------
-# Painel web
-# ----------------------------------------------------------------------
-def _svg(decisoes, limites, alvo) -> str:
-    if len(decisoes) < 2:
-        return "<p class='vazio'>O gráfico aparece quando chegarem os primeiros subgrupos.</p>"
-    medias = [d["media"] for d in decisoes]
-    valores = medias + [alvo] + ([limites["lic"], limites["lsc"]] if limites else [])
-    menor, maior = min(valores), max(valores)
-    folga = (maior - menor) * 0.12 or 0.5
-    menor, maior = menor - folga, maior + folga
-    largura, altura, margem = 640, 220, 34
-
-    def px(i):
-        return margem + i * (largura - 2 * margem) / (len(medias) - 1)
-
-    def py(v):
-        return altura - margem / 2 - (v - menor) * (altura - margem) / (maior - menor)
-
-    linhas = []
-    if limites:
-        for chave, classe in (("lsc", "lim"), ("lc", "lc"), ("lic", "lim")):
-            y = py(limites[chave])
-            linhas.append(f"<line class='{classe}' x1='{margem}' x2='{largura - margem}' y1='{y:.1f}' y2='{y:.1f}'/>"
-                          f"<text x='{largura - margem + 4}' y='{y + 4:.1f}'>{chave.upper()}</text>")
-    pontos = " ".join(f"{px(i):.1f},{py(v):.1f}" for i, v in enumerate(medias))
-    marcas = "".join(
-        f"<circle class='{'alarme' if d['alarme'] else 'ajuste' if d['acao'] != 'manter' else 'ponto'}' "
-        f"cx='{px(i):.1f}' cy='{py(d['media']):.1f}' r='{4 if d['acao'] != 'manter' or d['alarme'] else 2.5}'/>"
-        for i, d in enumerate(decisoes))
-    return (f"<svg viewBox='0 0 {largura} {altura}' role='img' aria-label='Médias recentes'>{''.join(linhas)}"
-            f"<polyline points='{pontos}'/>{marcas}</svg>")
-
-
-def painel(estado: Dict[str, Any]) -> str:
-    lim = estado["limites"]
-    decisoes = estado["ultimas_decisoes"]
-    unidade = html.escape(estado["unidade"])
-    ultima = decisoes[-1] if decisoes else None
-    linhas = "".join(
-        f"<tr class='{'alarme' if d['alarme'] else ''}'><td>{d['numero']}</td><td>{d['quando']}</td>"
-        f"<td>{fmt(d['media'], 2)}</td><td>{d['pwm']}</td><td>{html.escape(d['acao'])}</td>"
-        f"<td>{html.escape(d['motivo'])}</td></tr>" for d in reversed(decisoes[-15:]))
-    limites = (f"{fmt(lim['lic'], 2)} / {fmt(lim['lc'], 2)} / {fmt(lim['lsc'], 2)} {unidade}"
-               if lim else "ainda não calibrado")
-    estado_txt = html.escape(ultima["motivo"]) if ultima else "Aguardando o primeiro subgrupo do ESP32."
-    classe = "alarme" if ultima and ultima["alarme"] else "ok"
-    return f"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="3">
-<title>CEP remoto – {html.escape(estado['dispositivo'])}</title>
-<style>
-:root {{ --fundo:#f6f6f3; --cartao:#fff; --tinta:#111; --muda:#666; --borda:#ddd; --azul:#2a78d6;
-        --verm:#d03b3b; --lar:#ec835a; --verde:#0ca30c; }}
-@media (prefers-color-scheme: dark) {{ :root {{ --fundo:#141414; --cartao:#1e1e1e; --tinta:#eee;
-        --muda:#aaa; --borda:#333; }} }}
-body {{ margin:0; padding:16px; background:var(--fundo); color:var(--tinta);
-       font:15px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; }}
-main {{ max-width:980px; margin:auto; }} h1 {{ font-size:20px; margin:0 0 12px; }}
-.grade {{ display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; }}
-.cartao {{ background:var(--cartao); border:1px solid var(--borda); border-radius:10px; padding:12px; }}
-.rot {{ color:var(--muda); font-size:12px; }} .val {{ font-size:20px; font-weight:600; overflow-wrap:break-word; hyphens:auto; }}
-.estado {{ margin:12px 0; padding:10px 12px; border-radius:8px; border-left:5px solid var(--verde);
-          background:var(--cartao); }} .estado.alarme {{ border-color:var(--verm); }}
-svg {{ width:100%; height:auto; }} polyline {{ fill:none; stroke:var(--azul); stroke-width:1.8; }}
-line.lim {{ stroke:var(--verm); stroke-dasharray:6 4; }} line.lc {{ stroke:var(--muda); }}
-svg text {{ fill:var(--muda); font-size:11px; }} circle.ponto {{ fill:var(--azul); }}
-circle.ajuste {{ fill:var(--lar); }} circle.alarme {{ fill:var(--verm); }}
-table {{ width:100%; border-collapse:collapse; font-size:13px; }} td, th {{ padding:5px 6px;
-        border-bottom:1px solid var(--borda); text-align:left; vertical-align:top; }}
-tr.alarme td {{ color:var(--verm); }} .tabela {{ overflow-x:auto; }} .vazio {{ color:var(--muda); }}
-</style></head><body><main>
-<h1>CEP remoto em malha fechada · {html.escape(estado['dispositivo'])}</h1>
-<div class="grade">
- <div class="cartao"><div class="rot">Fase</div><div class="val">{html.escape(estado['nome_fase'])}</div></div>
- <div class="cartao"><div class="rot">Última média</div>
-   <div class="val">{fmt(ultima['media'], 2) + ' ' + unidade if ultima else '–'}</div></div>
- <div class="cartao"><div class="rot">PWM do aquecedor</div><div class="val">{estado['pwm']}</div></div>
- <div class="cartao"><div class="rot">Subgrupos recebidos</div>
-   <div class="val">{estado['subgrupos_recebidos']}</div></div>
- <div class="cartao"><div class="rot">Ajustes no acompanhamento</div>
-   <div class="val">{estado['ajustes_no_acompanhamento']}</div></div>
-</div>
-<div class="estado {classe}">{estado_txt}</div>
-<div class="cartao"><div class="rot">X-barra: LIC / LC / LSC = {limites} · alvo {fmt(estado['alvo'], 2)} {unidade}</div>
-{_svg(decisoes, lim, estado['alvo'])}</div>
-<h2 style="font-size:16px">Últimas decisões</h2>
-<div class="cartao tabela"><table><tr><th>#</th><th>Hora</th><th>Média</th><th>PWM</th><th>Ação</th>
-<th>Motivo</th></tr>{linhas}</table></div>
-<p class="rot">Esta página se atualiza a cada 3 s. Relatório PDF: abra <a href="/relatorio">/relatorio</a>
- no fim da demonstração.</p>
-</main></body></html>"""
 
 
 # ----------------------------------------------------------------------
@@ -235,6 +186,10 @@ def ip_local() -> str:
         return "127.0.0.1"
 
 
+def _parar(_sinal, _quadro):
+    raise KeyboardInterrupt      # "systemctl stop" também gera o relatório antes de sair
+
+
 def main(argv=None) -> int:
     for fluxo in (sys.stdout, sys.stderr):
         try:
@@ -242,12 +197,14 @@ def main(argv=None) -> int:
         except Exception:
             pass
     padrao = Configuracao()
-    p = argparse.ArgumentParser(description="Servidor do CEP remoto em malha fechada (ESP32 + estufa).")
+    p = argparse.ArgumentParser(description="Servidor do CEP remoto (ESP32 + estufa, ou Cardputer + ruído).")
+    p.add_argument("--modo", choices=["estufa", "ruido"], default="estufa",
+                   help="estufa: temperatura com controle do PWM; ruido: ruído ambiente do Cardputer, com alarmes")
     p.add_argument("--host", default="0.0.0.0", help="endereço de escuta (padrão: todas as interfaces)")
     p.add_argument("--porta", type=int, default=8000)
     p.add_argument("--alvo", type=float, default=padrao.alvo, help="temperatura desejada")
-    p.add_argument("--lse", type=float, default=padrao.lse)
-    p.add_argument("--lie", type=float, default=padrao.lie)
+    p.add_argument("--lse", type=float, default=None, help="padrão: 38 na estufa; nenhum no ruído")
+    p.add_argument("--lie", type=float, default=None, help="padrão: 32 na estufa; nenhum no ruído")
     p.add_argument("--n", type=int, default=padrao.n, help="medições por subgrupo (igual ao firmware)")
     p.add_argument("--calibracao", type=int, default=padrao.subgrupos_calibracao,
                    help="subgrupos usados na calibração")
@@ -255,26 +212,48 @@ def main(argv=None) -> int:
     p.add_argument("--espera", type=int, default=padrao.espera_apos_ajuste,
                    help="subgrupos de espera depois de cada ajuste")
     p.add_argument("--pwm-inicial", type=int, default=padrao.pwm_inicial)
-    p.add_argument("--unidade", default=padrao.unidade)
+    p.add_argument("--unidade", default=None, help="padrão: °C na estufa, dB no ruído")
+    p.add_argument("--codigo", default="2026", help="código pedido pelo site antes das ações na planta")
     p.add_argument("--saida", default="saida_malha", help="pasta do relatório e das calibrações")
     p.add_argument("--verboso", action="store_true", help="mostra também cada requisição HTTP")
     a = p.parse_args(argv)
-    if a.lse is not None and a.lie is not None and not a.lie < a.alvo < a.lse:
-        p.error("o alvo precisa ficar entre o LIE e o LSE")
-    config = Configuracao(alvo=a.alvo, lse=a.lse, lie=a.lie, n=a.n, subgrupos_calibracao=a.calibracao,
-                          ganho=a.ganho, espera_apos_ajuste=a.espera, pwm_inicial=a.pwm_inicial,
-                          unidade=a.unidade)
+    if a.modo == "ruido":
+        config = Configuracao.ruido(lse=a.lse, lie=a.lie, n=a.n, subgrupos_calibracao=a.calibracao,
+                                    unidade=a.unidade or "dB")
+    else:
+        lse = padrao.lse if a.lse is None else a.lse
+        lie = padrao.lie if a.lie is None else a.lie
+        if not lie < a.alvo < lse:
+            p.error("o alvo precisa ficar entre o LIE e o LSE")
+        config = Configuracao(alvo=a.alvo, lse=lse, lie=lie, n=a.n, subgrupos_calibracao=a.calibracao,
+                              ganho=a.ganho, espera_apos_ajuste=a.espera, pwm_inicial=a.pwm_inicial,
+                              unidade=a.unidade or padrao.unidade)
     try:
-        servidor = criar_servidor(a.host, a.porta, config, a.saida, verboso=a.verboso, silencioso=False)
+        servidor = criar_servidor(a.host, a.porta, config, a.saida, verboso=a.verboso, silencioso=False,
+                                  codigo=a.codigo)
     except OSError as erro:
         print(f"Não foi possível abrir a porta {a.porta}: {erro}. Tente outra com --porta.")
         return 1
+    try:
+        signal.signal(signal.SIGTERM, _parar)
+    except (AttributeError, ValueError):
+        pass
     ip = ip_local()
-    print("Servidor do CEP remoto em execução.")
-    print(f"  Painel:              http://{ip}:{a.porta}/   (ou http://localhost:{a.porta}/)")
-    print(f"  No firmware do ESP32: SERVIDOR = \"http://{ip}:{a.porta}/medicoes\"")
-    print(f"  Alvo {fmt(a.alvo, 1)} {a.unidade}, especificação {fmt(a.lie, 1)} a {fmt(a.lse, 1)} {a.unidade}, "
-          f"subgrupos de {a.n}. Ctrl+C encerra e gera o relatório PDF.\n")
+    print("Servidor do CEP remoto em execução.", flush=True)
+    print(f"  Painel:               http://{ip}:{a.porta}/   (ou http://localhost:{a.porta}/)")
+    if config.modo == "monitoramento":
+        print(f"  No Cardputer:         deixe SERVIDOR vazio se este aparelho for o roteador; senão, "
+              f"SERVIDOR = \"http://{ip}:{a.porta}/medicoes\"")
+    else:
+        print(f"  No firmware do ESP32: SERVIDOR = \"http://{ip}:{a.porta}/medicoes\"")
+    print(f"  Acesso remoto:        cloudflared tunnel --url http://localhost:{a.porta}")
+    c = config
+    if c.modo == "monitoramento":
+        print(f"  Monitoramento: {c.rotulo} em {c.unidade}, subgrupos de {c.n}, calibração com "
+              f"{c.subgrupos_calibracao} subgrupos. Ctrl+C encerra e gera o relatório PDF.\n", flush=True)
+    else:
+        print(f"  Alvo {fmt(c.alvo, 1)} {c.unidade}, especificação {fmt(c.lie, 1)} a {fmt(c.lse, 1)} {c.unidade}, "
+              f"subgrupos de {c.n}. Ctrl+C encerra e gera o relatório PDF.\n", flush=True)
     try:
         servidor.serve_forever()
     except KeyboardInterrupt:
@@ -283,7 +262,7 @@ def main(argv=None) -> int:
         servidor.server_close()
         pdf = servidor.gerar_relatorio()
         if pdf:
-            print(f"Relatório: {pdf}")
+            print(f"Relatório: {pdf}", flush=True)
     return 0
 
 

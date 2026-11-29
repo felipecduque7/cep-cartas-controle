@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CEP remoto · estufa</title>
+<style>
+:root { --fundo:#f6f6f3; --cartao:#fff; --tinta:#111; --muda:#666; --borda:#ddd; --azul:#2a78d6;
+        --verm:#d03b3b; --lar:#ec835a; --verde:#0ca30c; }
+@media (prefers-color-scheme: dark) { :root { --fundo:#141414; --cartao:#1e1e1e; --tinta:#eee; --muda:#aaa; --borda:#333; } }
+* { box-sizing:border-box; }
+body { margin:0; padding:16px; background:var(--fundo); color:var(--tinta); font:15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width:1000px; margin:auto; }
+h1 { font-size:20px; margin:0 0 2px; } .sub { color:var(--muda); font-size:13px; margin:0 0 12px; }
+h2 { font-size:16px; margin:18px 0 6px; }
+.grade { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; }
+.cartao { background:var(--cartao); border:1px solid var(--borda); border-radius:10px; padding:12px; }
+.rot { color:var(--muda); font-size:12px; } .val { font-size:20px; font-weight:600; overflow-wrap:break-word; hyphens:auto; }
+#estado { margin:12px 0; padding:10px 12px; border-radius:8px; border-left:5px solid var(--verde); background:var(--cartao); }
+#estado.alarme { border-color:var(--verm); }
+.cartas { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:10px; }
+svg { width:100%; height:auto; display:block; }
+polyline { fill:none; stroke:var(--azul); stroke-width:1.8; }
+line.lim { stroke:var(--verm); stroke-dasharray:6 4; } line.lc { stroke:var(--muda); }
+svg text { fill:var(--muda); font-size:11px; }
+circle.ponto { fill:var(--azul); } circle.ajuste { fill:var(--lar); } circle.alarme { fill:var(--verm); }
+.acoes { display:flex; flex-wrap:wrap; gap:8px; }
+button { padding:10px 14px; border-radius:8px; border:1px solid var(--borda); background:var(--cartao); color:var(--tinta); font:inherit; cursor:pointer; }
+button.ligado { background:var(--azul); border-color:var(--azul); color:#fff; }
+button.parar.ligado { background:var(--verm); border-color:var(--verm); }
+table { width:100%; border-collapse:collapse; font-size:13px; }
+td, th { padding:5px 6px; border-bottom:1px solid var(--borda); text-align:left; vertical-align:top; }
+tr.alarme td { color:var(--verm); } .tabela { overflow-x:auto; } a { color:var(--azul); }
+</style>
+</head>
+<body>
+<main>
+<h1 id="titulo">CEP remoto</h1>
+<p class="sub">CEP completo rodando no servidor (SBC) · o microcontrolador mede e aplica as decisões · atualiza a cada 2 s</p>
+
+<div class="grade">
+  <div class="cartao"><div class="rot">Leitura atual (sensor)</div><div class="val" id="leitura">–</div></div>
+  <div class="cartao"><div class="rot">Fase</div><div class="val" id="fase">–</div></div>
+  <div class="cartao"><div class="rot">Média do subgrupo</div><div class="val" id="media">–</div></div>
+  <div class="cartao"><div class="rot" id="rpwm">PWM do aquecedor</div><div class="val" id="pwm">–</div></div>
+  <div class="cartao"><div class="rot" id="rvent">Ventoinha</div><div class="val" id="vent">–</div></div>
+  <div class="cartao"><div class="rot" id="rcont">Subgrupos / ajustes</div><div class="val" id="cont">–</div></div>
+</div>
+<div id="estado">Aguardando o primeiro subgrupo do ESP32...</div>
+
+<div class="cartas">
+  <div class="cartao"><div class="rot" id="limx">Carta X-barra: limites ainda não calibrados</div><svg id="gx" viewBox="0 0 640 220"></svg></div>
+  <div class="cartao"><div class="rot" id="limr">Carta R: limites ainda não calibrados</div><svg id="gr" viewBox="0 0 640 220"></svg></div>
+</div>
+
+<h2>Ações na planta</h2>
+<div class="cartao">
+  <div class="acoes" id="acoes"></div>
+  <div class="rot" id="msg" style="margin-top:8px">O comando chega ao microcontrolador junto com a resposta do próximo subgrupo (alguns segundos).</div>
+</div>
+
+<h2>Últimas decisões do CEP</h2>
+<div class="cartao tabela"><table><thead><tr><th>#</th><th>Hora</th><th>Média</th><th>R</th><th>PWM</th><th>Ação</th><th>Motivo</th></tr></thead><tbody id="dec"></tbody></table></div>
+
+<h2>Ações feitas pelo site</h2>
+<div class="cartao tabela"><table><thead><tr><th>Hora</th><th>Subgrupo</th><th>Resultado</th></tr></thead><tbody id="acs"></tbody></table></div>
+</main>
+
+<script>
+let estado = { ventoinha:false, parada:false, silenciado:false };
+let modo = null;
+const BOTOES = {
+  controle: `<button id="bv" onclick="agir('ventoinha', !estado.ventoinha)">Ligar ventoinha</button>
+    <button id="bp" class="parar" onclick="agir('parada', !estado.parada)">Parada de emergência</button>
+    <button onclick="agir('recalibrar')">Recalibrar</button>
+    <button onclick="relatorio()">Gerar relatório PDF</button>`,
+  monitoramento: `<button onclick="agir('aviso')">Tocar aviso sonoro</button>
+    <button id="bs" onclick="agir('silenciar', !estado.silenciado)">Silenciar alarmes</button>
+    <button id="bp" class="parar" onclick="agir('pausa', !estado.parada)">Pausar medição</button>
+    <button onclick="agir('recalibrar')">Recalibrar</button>
+    <button onclick="relatorio()">Gerar relatório PDF</button>`
+};
+let codigo = '';
+try { codigo = sessionStorage.getItem('codigo') || ''; } catch (e) {}
+const $ = id => document.getElementById(id);
+const fx = (v, c = 2) => v == null ? '–' : Number(v).toFixed(c).replace('.', ',');
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+
+function grafico(svg, valores, marcas, lim) {
+  if (valores.length < 2) { svg.innerHTML = ''; return; }
+  let vs = valores.slice(); if (lim) vs = vs.concat([lim.lic, lim.lsc]);
+  let a = Math.min(...vs), b = Math.max(...vs), f = (b - a) * .12 || .5; a -= f; b += f;
+  const W = 640, H = 220, M = 34;
+  const px = i => M + i * (W - 2 * M) / (valores.length - 1), py = v => H - M / 2 - (v - a) * (H - M) / (b - a);
+  let o = '';
+  if (lim) for (const [k, c, nome] of [['lsc', 'lim', 'LSC'], ['lc', 'lc', 'LC'], ['lic', 'lim', 'LIC']]) {
+    const y = py(lim[k]).toFixed(1);
+    o += `<line class="${c}" x1="${M}" x2="${W - M}" y1="${y}" y2="${y}"/><text x="${W - M + 4}" y="${+y + 4}">${nome}</text>`;
+  }
+  o += `<polyline points="${valores.map((v, i) => px(i).toFixed(1) + ',' + py(v).toFixed(1)).join(' ')}"/>`;
+  valores.forEach((v, i) => { const m = marcas[i];
+    o += `<circle class="${m}" cx="${px(i).toFixed(1)}" cy="${py(v).toFixed(1)}" r="${m === 'ponto' ? 2.5 : 4}"/>`; });
+  svg.innerHTML = o;
+}
+
+function desenhar(d) {
+  const u = d.unidade, dec = d.ultimas_decisoes, ult = dec[dec.length - 1], L = d.limites;
+  const sub = d.ultimo_subgrupo, mon = d.modo === 'monitoramento';
+  if (modo !== d.modo) {                       // monta os botões e os rótulos do modo uma vez
+    modo = d.modo;
+    $('acoes').innerHTML = BOTOES[mon ? 'monitoramento' : 'controle'];
+    $('titulo').textContent = 'CEP remoto · ' + d.rotulo;
+    document.title = 'CEP remoto · ' + d.rotulo;
+    $('rpwm').textContent = mon ? 'Situação' : 'PWM do aquecedor';
+    $('rvent').textContent = mon ? 'Alarmes sonoros' : 'Ventoinha';
+    $('rcont').textContent = mon ? 'Subgrupos / alertas' : 'Subgrupos / ajustes';
+  }
+  const casas = mon ? 1 : 2;
+  $('leitura').textContent = sub ? fx(sub[sub.length - 1], casas) + ' ' + u : '–';
+  $('fase').textContent = d.parada ? (mon ? 'Em pausa' : 'Parada') : d.nome_fase;
+  $('media').textContent = ult ? fx(ult.media, casas) + ' ' + u : '–';
+  if (mon) {
+    $('pwm').textContent = d.parada ? 'Pausa' : (!ult ? '–' : ult.acao === 'alarme' ? 'Alarme' :
+                           ult.acao === 'alerta' ? 'Alerta' : 'Normal');
+    $('vent').textContent = d.silenciado ? 'Silenciados' : 'Ativos';
+  } else {
+    $('pwm').textContent = d.parada ? '0 (parada)' : d.pwm;
+    $('vent').textContent = d.ventoinha ? 'Ligada' : 'Desligada';
+  }
+  $('cont').textContent = d.subgrupos_recebidos + ' / ' + d.ajustes_no_acompanhamento;
+  const e = $('estado');
+  e.className = (d.parada || (ult && ult.alarme)) ? 'alarme' : '';
+  e.textContent = d.parada ? (mon ? 'Medição em pausa pelo site: os subgrupos não entram na carta.'
+                                  : 'Parada de emergência acionada pelo site: aquecedor desligado e CEP em pausa.')
+                           : (ult ? ult.motivo : 'Aguardando o primeiro subgrupo do microcontrolador...');
+  const marcas = dec.map(x => x.alarme ? 'alarme' : (x.acao !== 'manter' && x.fase === 'acompanhamento' ? 'ajuste' : 'ponto'));
+  $('limx').textContent = L ? `Carta X-barra: LIC ${fx(L.lic)} · LC ${fx(L.lc)} · LSC ${fx(L.lsc)} ${u}` : 'Carta X-barra: limites ainda não calibrados';
+  $('limr').textContent = L ? `Carta R: LC ${fx(L.r_lc)} · LSC ${fx(L.r_lsc)} ${u}` : 'Carta R: limites ainda não calibrados';
+  grafico($('gx'), dec.map(x => x.media), marcas, L ? { lic:L.lic, lc:L.lc, lsc:L.lsc } : null);
+  grafico($('gr'), dec.map(x => x.amplitude), dec.map(x => L && x.amplitude > L.r_lsc ? 'alarme' : 'ponto'),
+          L ? { lic:0, lc:L.r_lc, lsc:L.r_lsc } : null);
+  $('dec').innerHTML = dec.slice(-10).reverse().map(x =>
+    `<tr class="${x.alarme ? 'alarme' : ''}"><td>${x.numero}</td><td>${x.quando}</td><td>${fx(x.media, casas)}</td>` +
+    `<td>${fx(x.amplitude, casas)}</td><td>${mon ? '–' : x.pwm}</td><td>${esc(x.acao)}</td><td>${esc(x.motivo)}</td></tr>`).join('');
+  $('acs').innerHTML = d.acoes.slice().reverse().map(a =>
+    `<tr><td>${a.quando}</td><td>${a.subgrupo}</td><td>${esc(a.mensagem)}</td></tr>`).join('') ||
+    '<tr><td colspan="3" class="rot">Nenhuma ação ainda.</td></tr>';
+  estado = { ventoinha:d.ventoinha, parada:d.parada, silenciado:d.silenciado };
+  $('bp').className = 'parar' + (d.parada ? ' ligado' : '');
+  if (mon) {
+    $('bs').className = d.silenciado ? 'ligado' : '';
+    $('bs').textContent = d.silenciado ? 'Reativar alarmes' : 'Silenciar alarmes';
+    $('bp').textContent = d.parada ? 'Retomar medição' : 'Pausar medição';
+  } else {
+    $('bv').className = d.ventoinha ? 'ligado' : '';
+    $('bv').textContent = d.ventoinha ? 'Desligar ventoinha' : 'Ligar ventoinha';
+    $('bp').textContent = d.parada ? 'Retomar aquecimento' : 'Parada de emergência';
+  }
+}
+
+function atualizar() {
+  fetch('estado').then(r => r.json()).then(desenhar)
+    .catch(() => { $('estado').textContent = 'Sem resposta do servidor...'; $('estado').className = 'alarme'; });
+}
+
+function agir(acao, valor) {
+  if (!codigo) { codigo = prompt('Código para agir na planta:') || ''; if (!codigo) return; }
+  const corpo = new URLSearchParams({ acao, codigo });
+  if (valor !== undefined) corpo.set('valor', valor ? '1' : '0');
+  fetch('acao', { method:'POST', body:corpo }).then(r => r.json().then(j => {
+    try {
+      if (r.status === 403) { codigo = ''; sessionStorage.removeItem('codigo'); }
+      else sessionStorage.setItem('codigo', codigo);
+    } catch (e) {}
+    $('msg').textContent = j.mensagem; atualizar();
+  })).catch(() => { $('msg').textContent = 'Sem resposta do servidor.'; });
+}
+
+function relatorio() {
+  $('msg').textContent = 'Gerando o relatório...';
+  fetch('relatorio').then(r => r.json()).then(j => { $('msg').textContent = j.pdf ? 'Relatório atualizado no servidor: ' + j.pdf : 'Ainda não há dados para o relatório.'; })
+    .catch(() => { $('msg').textContent = 'Não foi possível gerar o relatório.'; });
+}
+
+atualizar();
+setInterval(atualizar, 2000);
+</script>
+</body>
+</html>

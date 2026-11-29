@@ -12,6 +12,10 @@ jobs:
         # O ubuntu-latest (26.04) não tem mais o Python 3.9; o 24.04 ainda tem.
         os: [ubuntu-24.04, windows-latest]
         python: ["3.9", "3.13"]
+        include:
+          # o Termux (celular que faz o papel de SBC no Projeto II) usa o Python 3.14
+          - os: ubuntu-24.04
+            python: "3.14"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

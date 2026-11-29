@@ -14,10 +14,16 @@ Fluxo de um processo físico (ex.: a estufa com ESP32):
 A correção é proporcional ao deslocamento estimado: PWM novo = PWM + ganho·(LC − nível),
 em que o nível é a média dos pontos que formaram o sinal. Depois de um ajuste, a contagem
 das regras recomeça, para o mesmo sinal não provocar correções repetidas.
+
+Modo "monitoramento" (ex.: ruído ambiente medido pelo microfone do Cardputer): não há
+aquecedor. A calibração começa no primeiro subgrupo e, no acompanhamento, a ação na planta
+é o alarme: sinal de alerta (regras 2 a 4 e tendência) ou alarme (regra 1, ou fora da
+especificação), que o microcontrolador mostra na tela e anuncia com um bipe.
 """
 
 from __future__ import annotations
 
+import copy
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -28,6 +34,7 @@ from .leitura import plano_de_dicionario
 from .util import fmt
 
 AQUECIMENTO, CALIBRACAO, ACOMPANHAMENTO = "aquecimento", "calibracao", "acompanhamento"
+CONTROLE, MONITORAMENTO = "controle", "monitoramento"
 NOMES_FASE = {AQUECIMENTO: "Aquecimento", CALIBRACAO: "Calibração", ACOMPANHAMENTO: "Acompanhamento"}
 
 
@@ -51,6 +58,15 @@ class Configuracao:
     subgrupos_estaveis: int = 5             # quantos seguidos no alvo (e sem deriva) para começar a calibrar
     espera_apos_ajuste: int = 8             # subgrupos sem novo ajuste, para o processo responder ao anterior
     janela_maxima: int = 30                 # subgrupos avaliados no acompanhamento
+    modo: str = CONTROLE                    # "controle" (estufa com PWM) ou "monitoramento" (alarmes)
+
+    @classmethod
+    def ruido(cls, **ajustes) -> "Configuracao":
+        """Monitoramento do ruído ambiente pelo microfone do Cardputer."""
+        base = dict(modo=MONITORAMENTO, alvo=0.0, lse=None, lie=None, unidade="dB",
+                    rotulo="Ruído ambiente", dispositivo="cardputer-ruido")
+        base.update(ajustes)
+        return cls(**base)
 
 
 @dataclass
@@ -78,12 +94,15 @@ class MalhaCEP:
         self.config = config or Configuracao()
         if self.config.n < 2:
             raise ValueError("A carta X-barra e R precisa de subgrupos com pelo menos 2 medições.")
+        if self.config.modo not in (CONTROLE, MONITORAMENTO):
+            raise ValueError(f"Modo desconhecido: {self.config.modo}. Use controle ou monitoramento.")
+        self.monitoramento = self.config.modo == MONITORAMENTO
         self.sessao = sessao                     # Sessao do pacote, para gravar no relatório PDF (opcional)
-        self.fase = AQUECIMENTO
+        self.fase = CALIBRACAO if self.monitoramento else AQUECIMENTO
         self.pwm = int(self.config.pwm_inicial)
         self.subgrupos: List[List[float]] = []   # tudo o que chegou, na ordem
         self.historico: List[Decisao] = []
-        self.inicio_calibracao: Optional[int] = None   # posição do primeiro subgrupo da calibração
+        self.inicio_calibracao: Optional[int] = 0 if self.monitoramento else None   # 1º subgrupo da calibração
         self.inicio_acompanhamento: Optional[int] = None
         self.inicio_janela: Optional[int] = None       # a contagem das regras recomeça daqui
         self.calibracao: Optional[Resultado] = None
@@ -93,6 +112,19 @@ class MalhaCEP:
         self._medias_aquecimento: List[float] = []
         self._espera = 0
         self._trava = threading.Lock()
+        # Ações na planta pedidas pelo site (o microcontrolador recebe na resposta de cada subgrupo)
+        self.ventoinha = False
+        self.parada = False
+        self.acoes: List[Dict[str, Any]] = []
+        self.ultimo_subgrupo: Optional[List[float]] = None
+        self._ignorar_pwm_recebido = False
+        self.silenciado = False                  # monitoramento: sem bipe automático no alarme
+        self._aviso_pendente = False             # monitoramento: bipe pedido pelo site (uma vez)
+        # Relatório: a calibração entra no PDF só quando o relatório é gerado, nunca durante a
+        # resposta ao microcontrolador (gráficos e PDF demoram, sobretudo num celular).
+        self._plano_calibracao = None
+        self._registro = {"calibracao": False}   # compartilhado com as cópias usadas no relatório
+        self.trava_relatorio = threading.Lock()
 
     # ------------------------------------------------------------------
     @property
@@ -103,16 +135,22 @@ class MalhaCEP:
         if not self.calibracao:
             return None
         x, r = self.calibracao.series_finais[0], self.calibracao.series_finais[1]
-        return {"lic": x.lic[0], "lc": x.lc[0], "lsc": x.lsc[0], "r_lc": r.lc[0], "r_lsc": r.lsc[0]}
+        return {"lic": x.lic[0], "lc": x.lc[0], "lsc": x.lsc[0], "r_lic": r.lic[0], "r_lc": r.lc[0],
+                "r_lsc": r.lsc[0]}
 
     def _limitar(self, pwm: float) -> int:
         return int(round(min(self.config.pwm_max, max(self.config.pwm_min, pwm))))
 
-    def _plano(self, subgrupos: Sequence[Sequence[float]], objetivo: str):
+    def _plano(self, subgrupos: Sequence[Sequence[float]], objetivo: str, com_limites: bool = False):
         c = self.config
         conteudo = {"Type": "X", "Goal": objetivo, "Unit": c.unidade, "Label": c.rotulo,
                     "Created_by": c.dispositivo, "Measured_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "Data": [list(s) for s in subgrupos]}
+        lim = self.limites() if com_limites else None
+        if lim:      # acompanhamento com os limites da calibração escritos no próprio plano
+            conteudo["LSC"] = {"X": lim["lsc"], "R": lim["r_lsc"]}
+            conteudo["LC"] = {"X": lim["lc"], "R": lim["r_lc"]}
+            conteudo["LIC"] = {"X": lim["lic"], "R": lim["r_lic"]}
         if c.lse is not None:
             conteudo["LSE"] = c.lse
         if c.lie is not None:
@@ -131,14 +169,25 @@ class MalhaCEP:
         if any(v != v or abs(v) == float("inf") for v in valores):
             raise ValueError("O subgrupo tem um valor inválido (NaN ou infinito): confira o sensor.")
         with self._trava:
-            if pwm_atual is not None:
+            self.ultimo_subgrupo = valores
+            media = sum(valores) / len(valores)
+            amplitude = max(valores) - min(valores)
+            if self.parada:
+                # Parada/pausa pelo site: o subgrupo não entra na carta.
+                if self.monitoramento:
+                    return Decisao(numero=len(self.subgrupos), fase=self.fase, acao="pausa", pwm=0, alarme=False,
+                                   motivo="Medição em pausa pelo site: os subgrupos não entram na carta.",
+                                   media=media, amplitude=amplitude)
+                return Decisao(numero=len(self.subgrupos), fase=self.fase, acao="desligar", pwm=self.config.pwm_min,
+                               alarme=True, motivo="Parada de emergência acionada pelo site: aquecedor desligado "
+                               "e CEP em pausa.", media=media, amplitude=amplitude)
+            if pwm_atual is not None and not self._ignorar_pwm_recebido:
                 try:
                     self.pwm = self._limitar(float(pwm_atual))
                 except (TypeError, ValueError):
                     pass
+            self._ignorar_pwm_recebido = False
             self.subgrupos.append(valores)
-            media = sum(valores) / len(valores)
-            amplitude = max(valores) - min(valores)
             if self.fase == AQUECIMENTO:
                 decisao = self._aquecer(media, amplitude)
             elif self.fase == CALIBRACAO:
@@ -187,14 +236,14 @@ class MalhaCEP:
         c = self.config
         dados = self.subgrupos[self.inicio_calibracao:]
         if len(dados) < c.subgrupos_calibracao:
+            complemento = "" if self.monitoramento else " com PWM fixo"
             return self._decisao("manter", self.pwm, False,
-                                 f"Calibrando: {len(dados)}/{c.subgrupos_calibracao} subgrupos com PWM fixo.",
+                                 f"Calibrando: {len(dados)}/{c.subgrupos_calibracao} subgrupos{complemento}.",
                                  media, amplitude)
         plano = self._plano(dados, "Calibrar")
-        if self.sessao is not None:
-            self.calibracao = self.sessao.processar_plano(plano, avisar=lambda _t: None)
-        else:
-            self.calibracao = calibrar(plano)
+        self.calibracao = calibrar(plano)          # só o cálculo: rápido, sem gráficos nem PDF
+        self._plano_calibracao = plano
+        self._registro = {"calibracao": False}     # uma nova calibração ainda não está no relatório
         self.fase = ACOMPANHAMENTO
         self.inicio_acompanhamento = self.inicio_janela = len(self.subgrupos)
         lim = self.limites()
@@ -203,8 +252,42 @@ class MalhaCEP:
         alarme = self.calibracao.nivel == "critico"
         return self._decisao("manter", self.pwm, alarme, motivo, media, amplitude, CALIBRACAO)
 
+    # --- Fase II (monitoramento): a ação é o alarme --------------------------------
+    def _monitorar(self, media: float, amplitude: float) -> Decisao:
+        c = self.config
+        janela = self.subgrupos[self.inicio_acompanhamento:][-c.janela_maxima:]
+        if len(janela) < 2:
+            janela = self.subgrupos[-2:]
+        resultado = acompanhar(self._plano(janela, "Acompanhar"), self.params, "calibração do monitoramento")
+        self.ultimo_acompanhamento = resultado
+        ultimo = len(janela)
+        numero = len(self.subgrupos)
+        sinais_x = [s for s in resultado.sinais_finais.get("xbarra", []) if ultimo in s.pontos]
+        sinais_r = [s for s in resultado.sinais_finais.get("r", []) if ultimo in s.pontos]
+        u = c.unidade
+        if c.lse is not None and media > c.lse:
+            return self._decisao("alarme", 0, True, f"Subgrupo {numero}: média {fmt(media, 1)} {u} acima do LSE "
+                                 f"{fmt(c.lse, 1)} {u}.", media, amplitude)
+        if c.lie is not None and media < c.lie:
+            return self._decisao("alarme", 0, True, f"Subgrupo {numero}: média {fmt(media, 1)} {u} abaixo do LIE "
+                                 f"{fmt(c.lie, 1)} {u}.", media, amplitude)
+        fora = [("X-barra", s) for s in sinais_x if s.regra == "1"] + [("R", s) for s in sinais_r if s.regra == "1"]
+        if fora:
+            carta, sinal = fora[0]
+            return self._decisao("alarme", 0, True, f"Subgrupo {numero}: fora dos limites ({sinal.lado}) na carta "
+                                 f"{carta}: causa especial no ambiente.", media, amplitude)
+        if sinais_x:
+            ordem = {"2": 0, "3": 1, "4": 2, "T": 3}
+            sinal = min(sinais_x, key=lambda s: ordem.get(s.regra, 9))
+            nome = "tendência" if sinal.regra == "T" else f"regra {sinal.regra}"
+            return self._decisao("alerta", 0, False, f"Subgrupo {numero}: sinal de alerta ({nome}, {sinal.lado}) "
+                                 "na carta X-barra: o nível do ambiente está mudando.", media, amplitude)
+        return self._decisao("manter", 0, False, "Sem sinais: ambiente sob controle.", media, amplitude)
+
     # --- Fase II: acompanhamento com ajuste só quando a carta sinaliza -------------
     def _acompanhar(self, media: float, amplitude: float) -> Decisao:
+        if self.monitoramento:
+            return self._monitorar(media, amplitude)
         c = self.config
         janela = self.subgrupos[self.inicio_janela:][-c.janela_maxima:]
         deslocamento_janela = len(self.subgrupos) - len(janela)     # posição do 1º ponto da janela
@@ -267,6 +350,60 @@ class MalhaCEP:
         self.inicio_janela = len(self.subgrupos)
 
     # ------------------------------------------------------------------
+    def acionar(self, acao: str, valor: Optional[bool] = None) -> str:
+        """Ação na planta pedida pelo site. Devolve a mensagem para mostrar a quem pediu."""
+        with self._trava:
+            if acao == "ventoinha" and not self.monitoramento:
+                self.ventoinha = bool(valor)
+                mensagem = ("Ventoinha ligada: a estufa vai esfriar e a carta deve sinalizar." if self.ventoinha
+                            else "Ventoinha desligada.")
+            elif acao == "parada" and not self.monitoramento:
+                ativar = bool(valor)
+                if self.parada and not ativar:
+                    self._ignorar_pwm_recebido = True    # o ESP32 ainda informa o PWM 0 da parada
+                self.parada = ativar
+                mensagem = ("Parada de emergência: aquecedor desligado e CEP em pausa." if ativar
+                            else f"Aquecimento retomado com PWM {self.pwm}; o CEP volta a decidir.")
+            elif acao == "aviso" and self.monitoramento:
+                self._aviso_pendente = True
+                mensagem = "Aviso sonoro enviado: o Cardputer toca o bipe na próxima resposta."
+            elif acao == "silenciar" and self.monitoramento:
+                self.silenciado = bool(valor)
+                mensagem = ("Alarmes silenciados: o alarme aparece só na tela." if self.silenciado
+                            else "Alarmes sonoros reativados.")
+            elif acao == "pausa" and self.monitoramento:
+                self.parada = bool(valor)
+                mensagem = ("Medição em pausa: os subgrupos não entram na carta." if self.parada
+                            else "Medição retomada.")
+            elif acao == "recalibrar":
+                self.fase = CALIBRACAO
+                self.inicio_calibracao = len(self.subgrupos)
+                self.inicio_acompanhamento = self.inicio_janela = None
+                self.calibracao = None
+                self._espera = 0
+                mensagem = (f"Recalibrando: os próximos {self.config.subgrupos_calibracao} subgrupos"
+                            + ("" if self.monitoramento else f", com PWM fixo em {self.pwm},")
+                            + " formam novos limites.")
+            else:
+                validas = "aviso, silenciar, pausa ou recalibrar" if self.monitoramento else \
+                    "ventoinha, parada ou recalibrar"
+                raise ValueError(f"Ação desconhecida: {acao}. Use {validas}.")
+            self.acoes.append({"quando": datetime.now().strftime("%H:%M:%S"), "subgrupo": len(self.subgrupos),
+                               "acao": acao, "valor": valor, "mensagem": mensagem})
+            return mensagem
+
+    def resposta(self, decisao: "Decisao") -> Dict[str, Any]:
+        """O que o servidor devolve ao microcontrolador: a decisão, os limites e os comandos do site."""
+        dados = decisao.resposta(self.limites())
+        if self.monitoramento:
+            with self._trava:
+                aviso, self._aviso_pendente = self._aviso_pendente, False
+            dados.update({"aviso": aviso, "silenciado": self.silenciado, "pausa": self.parada})
+        else:
+            dados.update({"ventoinha": self.ventoinha, "parada": self.parada})
+        return dados
+
+    # ------------------------------------------------------------------
     def estado(self) -> Dict[str, Any]:
         """Resumo para o painel web e para o endpoint /estado."""
         with self._trava:
@@ -274,6 +411,9 @@ class MalhaCEP:
             ajustes = sum(1 for d in self.historico if d.fase == ACOMPANHAMENTO and d.acao != "manter")
             return {
                 "dispositivo": self.config.dispositivo,
+                "modo": self.config.modo,
+                "rotulo": self.config.rotulo,
+                "silenciado": self.silenciado,
                 "fase": self.fase,
                 "nome_fase": NOMES_FASE[self.fase],
                 "pwm": self.pwm,
@@ -286,7 +426,20 @@ class MalhaCEP:
                 "status_calibracao": self.calibracao.status if self.calibracao else None,
                 "ajustes_no_acompanhamento": ajustes,
                 "ultimas_decisoes": ultimas,
+                "ventoinha": self.ventoinha,
+                "parada": self.parada,
+                "ultimo_subgrupo": self.ultimo_subgrupo,
+                "acoes": self.acoes[-10:],
             }
+
+    def copia_para_relatorio(self) -> "MalhaCEP":
+        """Cópia do estado atual, para gerar o relatório sem segurar o recebimento dos subgrupos."""
+        with self._trava:
+            copia = copy.copy(self)
+            copia.subgrupos = list(self.subgrupos)
+            copia.historico = list(self.historico)
+            copia.acoes = list(self.acoes)
+            return copia
 
     def subgrupos_acompanhamento(self) -> List[List[float]]:
         if self.inicio_acompanhamento is None:
@@ -304,11 +457,16 @@ def grafico_malha(malha: MalhaCEP, caminho) -> str:
     cor = graficos.COR
     decisoes = malha.historico
     x = [d.numero for d in decisoes]
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(graficos.LARGURA, 4.6), sharex=True,
-                                   gridspec_kw={"height_ratios": [2.2, 1]})
+    if malha.monitoramento:                 # sem PWM: só a carta das médias
+        fig, ax1 = plt.subplots(1, 1, figsize=(graficos.LARGURA, 3.4))
+        eixos = (ax1,)
+    else:
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(graficos.LARGURA, 4.6), sharex=True,
+                                       gridspec_kw={"height_ratios": [2.2, 1]})
+        eixos = (ax1, ax2)
     inicio_cal = (malha.inicio_calibracao or 0) + 0.5
     inicio_ac = (malha.inicio_acompanhamento or len(decisoes)) + 0.5
-    for ax in (ax1, ax2):
+    for ax in eixos:
         if malha.inicio_calibracao is not None:
             ax.axvspan(inicio_cal, inicio_ac, color=cor["grade"], alpha=0.45, lw=0, zorder=0)
         graficos._estilo(ax)
@@ -318,18 +476,24 @@ def grafico_malha(malha: MalhaCEP, caminho) -> str:
         ax1.hlines([lim["lic"], lim["lsc"]], inicio_ac, x[-1] + 0.5, colors=cor["critico"], lw=1.0,
                    linestyles=(0, (5, 3)), zorder=2)
         ax1.hlines(lim["lc"], inicio_ac, x[-1] + 0.5, colors=cor["tinta2"], lw=1.0, zorder=2)
-    ax1.axhline(malha.config.alvo, color=cor["muda"], lw=0.8, ls=":", zorder=1)
+    if not malha.monitoramento:
+        ax1.axhline(malha.config.alvo, color=cor["muda"], lw=0.8, ls=":", zorder=1)
     ajustes = [d for d in decisoes if d.fase == ACOMPANHAMENTO and d.acao != "manter"]
     if ajustes:
+        rotulo = "alerta ou alarme" if malha.monitoramento else "ajuste da malha"
         ax1.scatter([d.numero for d in ajustes], [d.media for d in ajustes], s=46, marker="D",
-                    color=cor["alerta"], edgecolors=cor["superficie"], zorder=5, label="ajuste da malha")
+                    color=cor["alerta"], edgecolors=cor["superficie"], zorder=5, label=rotulo)
         ax1.legend(loc="lower right", fontsize=7, frameon=False)
     ax1.set_ylabel(f"Média do subgrupo ({malha.config.unidade})")
-    ax1.set_title(f"{malha.config.rotulo}: aquecimento, calibração (faixa cinza) e acompanhamento",
-                  loc="left")
-    ax2.step(x, [d.pwm for d in decisoes], where="post", color=cor["tinta2"], lw=1.2)
-    ax2.set_ylabel("PWM")
-    ax2.set_xlabel("Subgrupo")
+    fases = "calibração (faixa cinza) e acompanhamento" if malha.monitoramento else \
+        "aquecimento, calibração (faixa cinza) e acompanhamento"
+    ax1.set_title(f"{malha.config.rotulo}: {fases}", loc="left")
+    if malha.monitoramento:
+        ax1.set_xlabel("Subgrupo")
+    else:
+        ax2.step(x, [d.pwm for d in decisoes], where="post", color=cor["tinta2"], lw=1.2)
+        ax2.set_ylabel("PWM")
+        ax2.set_xlabel("Subgrupo")
     fig.tight_layout()
     fig.savefig(caminho, dpi=graficos.DPI)
     plt.close(fig)
@@ -340,13 +504,46 @@ def registrar_no_relatorio(malha: MalhaCEP, sessao) -> Optional[str]:
     """Acrescenta ao PDF o acompanhamento (com a carta) e a seção da malha fechada. Devolve o PDF."""
     if not malha.historico:
         return None
+    if malha.calibracao is not None and malha._plano_calibracao is not None \
+            and not malha._registro["calibracao"]:
+        # Calibração completa no PDF (tentativos, pontos retirados, revisados) e salva em disco.
+        sessao.processar_plano(malha._plano_calibracao, avisar=lambda _t: None)
+        malha._registro["calibracao"] = True
     acompanhados = malha.subgrupos_acompanhamento()
     if malha.calibracao is not None and len(acompanhados) >= 2:
-        plano = malha._plano(acompanhados, "Acompanhar")
-        sessao.processar_plano(plano, calibracao_forcada=malha.calibracao.calibracao_salva,
-                               avisar=lambda _t: None)
+        plano = malha._plano(acompanhados, "Acompanhar", com_limites=True)
+        sessao.processar_plano(plano, avisar=lambda _t: None)
     rel = sessao.relatorio
     c = malha.config
+    if malha.monitoramento:
+        rel.secao(f"Monitoramento remoto – {c.rotulo}")
+        rel.paragrafo(
+            "O microcontrolador mede a variável e envia cada subgrupo ao servidor. O servidor calibra a carta "
+            "X-barra e R com os primeiros subgrupos e, no acompanhamento, devolve a cada subgrupo a situação "
+            "do ambiente: sob controle, sinal de alerta (regras 2 a 4 e tendência) ou alarme (ponto fora dos "
+            "limites ou da especificação). No alarme, o microcontrolador mostra o aviso na tela e toca um bipe."
+        )
+        rel.pares([
+            ("Dispositivo", c.dispositivo), ("Variável", f"{c.rotulo} ({c.unidade})"),
+            ("Especificação", f"{fmt(c.lie, 1) if c.lie is not None else '–'} a "
+                              f"{fmt(c.lse, 1) if c.lse is not None else '–'} {c.unidade}"),
+            ("Medições por subgrupo", c.n), ("Subgrupos da calibração", c.subgrupos_calibracao),
+            ("Subgrupos recebidos", len(malha.subgrupos)),
+        ])
+        pasta = rel.pasta_graficos
+        pasta.mkdir(parents=True, exist_ok=True)
+        caminho = pasta / f"malha_{len(list(pasta.glob('malha_*.png'))) + 1:02d}.png"
+        rel.imagem(grafico_malha(malha, caminho))
+        eventos = [d for d in malha.historico if d.acao in ("alerta", "alarme") and d.fase == ACOMPANHAMENTO]
+        if eventos:
+            rel.subtitulo("Alertas e alarmes no acompanhamento")
+            rel.tabela(["Subgrupo", "Hora", "Tipo", "Média", "Motivo"],
+                       [[d.numero, d.quando, d.acao, fmt(d.media, 1), d.motivo] for d in eventos],
+                       larguras=[2.0, 1.9, 1.6, 1.5, 10.0])
+        else:
+            rel.paragrafo("Nenhum alerta ou alarme no acompanhamento: o ambiente ficou sob controle.")
+        _tabela_acoes(rel, malha)
+        return str(rel.salvar())
     rel.secao(f"Malha fechada – {c.rotulo}")
     rel.paragrafo(
         "O microcontrolador mede o processo e envia cada subgrupo ao servidor. O servidor leva o processo ao "
@@ -376,4 +573,16 @@ def registrar_no_relatorio(malha: MalhaCEP, sessao) -> Optional[str]:
                    larguras=[2.0, 1.9, 1.8, 1.3, 10.0])
     else:
         rel.paragrafo("Nenhum ajuste foi necessário no acompanhamento: a carta não deu sinais.")
+    _tabela_acoes(rel, malha)
     return str(rel.salvar())
+
+
+def _tabela_acoes(rel, malha: MalhaCEP) -> None:
+    if not malha.acoes:
+        return
+    rel.subtitulo("Ações na planta pedidas pelo site")
+    rel.tabela(["Hora", "Subgrupo", "Ação", "Resultado"],
+               [[a["quando"], a["subgrupo"], a["acao"] + ("" if a["valor"] is None else
+                                                          (" (ligar)" if a["valor"] else " (desligar)")),
+                 a["mensagem"]] for a in malha.acoes],
+               larguras=[1.9, 2.0, 3.2, 10.0])

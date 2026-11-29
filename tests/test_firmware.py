@@ -70,3 +70,86 @@ def test_malha_embarcada_compensa_a_perturbacao(executavel):
     assert abs(float(campos["lc"]) - 35) < 0.4
     assert int(campos["pwm"]) > int(campos["pwm_antes"]) + 30          # compensou o ambiente mais frio
     assert abs(float(campos["media_final"]) - float(campos["lc"])) < 0.4
+
+
+# ---------------------------------------------------------------------------
+# MonitorCEP (Cardputer, ruído ambiente) contra o servidor.py --modo ruido
+# ---------------------------------------------------------------------------
+def _sala_com_eventos(semente, total=140):
+    """Ruído de uma sala com conversa, palmas, aumento gradual e uma recalibração no meio."""
+    from cep.simulacao import AmbienteRuido
+    gerador = random.Random(semente)
+    sala = AmbienteRuido(semente=semente)
+    subgrupos, recalibrar_em = [], gerador.randint(80, 100)
+    for k in range(1, total + 1):
+        if k == gerador.randint(30, 40):
+            sala.nivel += gerador.choice([4.0, 8.0])                 # começa uma conversa
+        if k == 60:
+            sala.nivel = 45.0                                        # a conversa acaba
+        if 65 <= k < 72:
+            sala.nivel += 0.6                                        # barulho aumentando aos poucos
+        sub = sala.subgrupo()
+        if gerador.random() < 0.06:
+            sub[gerador.randrange(5)] += gerador.choice([10.0, 15.0])   # palma: um pico em uma leitura
+        subgrupos.append([round(v, 1) for v in sub])
+    return subgrupos, recalibrar_em
+
+
+def _comparar_monitor(executavel, subgrupos, recalibrar_em):
+    from cep.malha import Configuracao, MalhaCEP
+    malha = MalhaCEP(Configuracao.ruido())
+    esperado = []
+    for k, sub in enumerate(subgrupos, start=1):
+        if k == recalibrar_em:
+            malha.acionar("recalibrar")
+        d = malha.receber(sub)
+        esperado.append((d.numero, d.fase, d.acao))
+    linhas = [("R " if k == recalibrar_em else "") + " ".join(map(str, sub))
+              for k, sub in enumerate(subgrupos, start=1)]
+    saida = rodar(executavel, f"mon 5 {len(subgrupos)}\n" + "\n".join(linhas)).strip().splitlines()
+    obtido = [(int(c[0]), c[1], c[2]) for c in (linha.split() for linha in saida[:-1])]
+    assert obtido == esperado
+    lic, lc, lsc, rlc, rlsc = map(float, saida[-1].split()[1:6])
+    lim = malha.limites()           # limites da última calibração (depois da recalibração)
+    assert (lic, lc, lsc, rlc, rlsc) == pytest.approx(
+        (lim["lic"], lim["lc"], lim["lsc"], lim["r_lc"], lim["r_lsc"]), abs=1e-3)
+    return [acao for _, fase, acao in esperado if fase == "acompanhamento"]
+
+
+@pytest.mark.parametrize("semente", range(8))
+def test_monitor_embarcado_classifica_igual_ao_servidor(executavel, semente):
+    subgrupos, recalibrar_em = _sala_com_eventos(semente)
+    acoes = _comparar_monitor(executavel, subgrupos, recalibrar_em)
+    assert "alarme" in acoes                       # o cenário exercita alarmes de verdade
+
+
+def test_monitor_embarcado_exercita_todas_as_classes(executavel):
+    acoes = []
+    for semente in range(8):
+        subgrupos, recalibrar_em = _sala_com_eventos(semente)
+        acoes += _comparar_monitor(executavel, subgrupos, recalibrar_em)
+    assert {"manter", "alerta", "alarme"} <= set(acoes)
+
+
+def test_copias_do_cep_embarcado_sao_identicas():
+    """O Arduino só compila arquivos da pasta do sketch: cada firmware tem a sua cópia do .h."""
+    copias = sorted((RAIZ / "firmware").glob("*/cep_embarcado.h"))
+    assert len(copias) >= 2
+    referencia = copias[0].read_bytes()
+    for copia in copias[1:]:
+        assert copia.read_bytes() == referencia, f"{copia} diferente de {copias[0]}"
+
+
+@pytest.mark.parametrize("sketch", ["cardputer_cep_embarcado", "esp32_cep_embarcado"])
+def test_javascript_das_paginas_embarcadas_e_valido(sketch, tmp_path):
+    """O site embarcado fica num texto dentro do .ino; um erro de JavaScript só apareceria na placa."""
+    import re
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node não encontrado")
+    fonte = (RAIZ / "firmware" / sketch / f"{sketch}.ino").read_text(encoding="utf-8")
+    pagina = re.search(r'R"html\((.*)\)html"', fonte, re.S).group(1)
+    script = re.search(r"<script>(.*)</script>", pagina, re.S).group(1)
+    arquivo = tmp_path / "pagina.js"
+    arquivo.write_text(script, encoding="utf-8")
+    subprocess.run([node, "--check", str(arquivo)], check=True, capture_output=True, text=True)
