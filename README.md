@@ -28,7 +28,7 @@ Engenheiros* (LTC).
 - **Relatório PDF cumulativo** com interpretação em texto, tabelas e gráficos.
 - **Três formas de uso:** menu no terminal, linha de comando e uma página web opcional (Streamlit).
 - **Módulo de entrada:** medições por teclado, arquivo CSV ou porta serial (Arduino/ESP32).
-- **139 testes automatizados**, incluindo o gabarito conferido à mão e 60 conjuntos de dados
+- **160 testes automatizados**, incluindo o gabarito conferido à mão e 60 conjuntos de dados
   aleatórios, rodando no GitHub Actions em Linux e Windows.
 
 ## Em 1 minuto
@@ -67,10 +67,22 @@ O mesmo motor de cálculo controla um processo físico: uma estufa que deve fica
 mede a temperatura com um DS18B20 e envia subgrupos de 5 leituras. A carta X-barra e R calibra
 o processo e, no acompanhamento, só corrige o PWM do aquecedor quando a carta dá um sinal.
 
-- **CEP remoto:** `python servidor.py` recebe as medições por HTTP, decide o PWM, mostra um painel
-  web e gera o relatório PDF. O ESP32 roda `firmware/esp32_estufa_remoto`.
-- **CEP embarcado:** `firmware/esp32_cep_embarcado` faz tudo no próprio ESP32 e serve a página
-  em `http://192.168.4.1`.
+- **CEP remoto (Projeto II):** `python servidor.py` roda no Raspberry Pi. Ele recebe as medições do
+  ESP32 por HTTP, decide o PWM e serve um painel em tempo real com as cartas X-barra e R e botões de
+  ação na planta. Também gera o relatório PDF. O ESP32 roda `firmware/esp32_estufa_remoto`, e o
+  acesso remoto é por túnel HTTPS. Instalação no Pi em um comando: [docs/RASPBERRY.md](docs/RASPBERRY.md).
+- **CEP embarcado (Projeto I):** `firmware/esp32_cep_embarcado` faz tudo no próprio ESP32, que roda
+  um servidor HTTP com a leitura do sensor, o gráfico da carta e botões que agem na planta
+  (ventoinha e parada de emergência, protegidos por código). A página fica acessível pela internet
+  por um túnel HTTPS da Cloudflare.
+- **Cardputer como servidor (Projeto I):** `firmware/cardputer_cep_embarcado` roda o servidor HTTP e o
+  CEP do ruído no próprio Cardputer, com a leitura do microfone, as cartas X-barra e R e botões que
+  agem na planta (bipe, mensagem na tela, silenciar, recalibrar). O celular só abre o túnel de acesso
+  remoto. Guia: [docs/CARDPUTER.md](docs/CARDPUTER.md).
+- **Cardputer + celular Android (Projeto II sem peças extras):** o M5Stack Cardputer mede o **ruído
+  ambiente** pelo microfone e manda os subgrupos ao `servidor.py --modo ruido`, que roda no Termux do
+  celular. O celular também é o roteador e o túnel. No alarme, o Cardputer fica vermelho e apita.
+  Guia: [docs/ANDROID.md](docs/ANDROID.md).
 - **Sem hardware:** `python ferramentas/simulador_esp32.py` faz o papel do ESP32 com uma estufa virtual.
 
 A lógica em C++ do firmware é testada no PC e calcula os mesmos limites que o software em Python.
@@ -99,7 +111,7 @@ Phase II monitoring for X-bar/R, I-MR, p, np, c and u charts, applies the Wester
 estimates level shifts and trends, computes detection probability and ARL from each chart's exact
 distribution, reports process capability (Cp, Cpk, Pp, Ppk) and builds a cumulative PDF report.
 It ships with a terminal menu, a CLI, an optional Streamlit web app, serial-port data acquisition
-(Arduino/ESP32) and 139 automated tests. Course project, Electronic Engineering, University of
+(Arduino/ESP32) and 160 automated tests. Course project, Electronic Engineering, University of
 Brasília.
 
 ---
@@ -351,7 +363,9 @@ Os testes conferem, entre outras coisas:
 - a malha fechada: aquecimento, calibração e correção de uma perturbação na estufa simulada, e o
   servidor HTTP de ponta a ponta com o simulador do ESP32;
 - a lógica do firmware em C++ (compilada com o g++, quando existe), que precisa dar os mesmos
-  limites do software em Python.
+  limites do software em Python e, no monitoramento do ruído, a mesma classificação (normal, alerta
+  ou alarme) que o `servidor.py --modo ruido`, subgrupo a subgrupo;
+- o JavaScript das páginas (painel do servidor e sites embarcados), conferido com o `node --check`.
 
 Para gerar de novo os exemplos simulados de todos os tipos: `python ferramentas/gerar_exemplos.py`.
 
@@ -380,14 +394,17 @@ cep-cartas-controle/
 │   ├── entrada.py          módulo de entrada de medições
 │   ├── malha.py            malha fechada: aquecimento, calibração e ajuste pelos sinais da carta
 │   ├── simulacao.py        estufa simulada (modelo de 1ª ordem com ruído)
+│   ├── painel.html         painel em tempo real do servidor.py
 │   └── menu.py             menu interativo
 ├── firmware/
 │   ├── esp32_estufa_remoto/    ESP32 que envia os subgrupos ao servidor.py
 │   ├── esp32_cep_embarcado/    ESP32 que faz o CEP sozinho (cep_embarcado.h) e serve a página
+│   ├── cardputer_cep_embarcado/ Cardputer com servidor HTTP e CEP do ruído embarcados (Projeto I)
+│   ├── cardputer_ruido_remoto/ Cardputer medindo o ruído ambiente para o servidor.py --modo ruido
 │   └── testes/                 teste da lógica em C++ no PC
 ├── dados/                  arquivos da disciplina (simulado da prova)
 ├── exemplos/               exemplos simulados de todos os tipos de carta
-├── ferramentas/            gerador dos exemplos e simulador do ESP32
+├── ferramentas/            gerador dos exemplos, simulador do ESP32 e instalação no Raspberry Pi
 ├── tests/                  testes automatizados
 └── .github/workflows/      testes automáticos no GitHub (Linux e Windows, Python 3.9 e 3.13)
 ```

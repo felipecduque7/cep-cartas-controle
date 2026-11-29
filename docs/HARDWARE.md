@@ -8,8 +8,10 @@ As duas apresentações da disciplina saem do mesmo hardware:
 
 | Avaliação | Quem faz o CEP | Firmware | No PC |
 |---|---|---|---|
-| Servidor embarcado em MCU, malha fechada | o próprio ESP32 | `firmware/esp32_cep_embarcado` | nada (a página abre no celular) |
-| CEP remoto com servidor externo, malha fechada | o `servidor.py` no PC | `firmware/esp32_estufa_remoto` | `python servidor.py` |
+| Projeto I: servidor embarcado em MCU | o próprio ESP32 (servidor HTTP) | `firmware/esp32_cep_embarcado` | só o túnel de acesso remoto ([seção 5](#5-acesso-remoto-projeto-i)) |
+| Projeto I sem peças: Cardputer e ruído | o próprio Cardputer (servidor HTTP) | `firmware/cardputer_cep_embarcado` | guia próprio: [CARDPUTER.md](CARDPUTER.md) |
+| Projeto II: CEP remoto num SBC | o `servidor.py` no Raspberry Pi | `firmware/esp32_estufa_remoto` | guia próprio: [RASPBERRY.md](RASPBERRY.md) |
+| Projeto II sem peças: ruído ambiente | o `servidor.py --modo ruido` no celular (Termux) | `firmware/cardputer_ruido_remoto` | guia próprio: [ANDROID.md](ANDROID.md) |
 
 ## 1. Como a malha funciona
 
@@ -46,9 +48,10 @@ As duas apresentações da disciplina saem do mesmo hardware:
 | Chave do aquecedor | MOSFET de nível lógico: IRLZ44N ou módulo D4184 | o IRF520 **não** serve: não satura com 3,3 V |
 | Resistores do MOSFET | 220 Ω (gate) e 10 kΩ (gate ao GND) | o de 10 kΩ mantém o aquecedor desligado no boot |
 | Fonte | 12 V / 2 A | o GND da fonte precisa ser **o mesmo** do ESP32 |
-| Ventoinha (opcional) | cooler 12 V 80 mm + 2º MOSFET + diodo 1N4007 | serve para circular o ar e para provocar perturbações |
+| Ventoinha | cooler 12 V 80 mm + 2º MOSFET + diodo 1N4007 | é a ação na planta dos botões do site: esfria a estufa |
 | Caixa | isopor ou MDF pequeno (cerca de 20 × 15 × 15 cm) | o resistor fica numa chapa de alumínio, sem encostar no isopor |
 | Alarme | LED da própria placa (GPIO 2) ou LED + 330 Ω / buzzer | |
+| SBC (Projeto II) | Raspberry Pi 3, 4, 5 ou Zero 2 W, com cartão de 16 GB | roda o CEP completo e o site |
 
 ## 3. Ligações
 
@@ -58,7 +61,7 @@ As duas apresentações da disciplina saem do mesmo hardware:
 | GPIO 4 | DADOS do DS18B20 e o outro lado do 4,7 kΩ |
 | GND | GND do DS18B20, source dos MOSFETs e GND da fonte de 12 V |
 | GPIO 25 | resistor de 220 Ω → gate do MOSFET do aquecedor (10 kΩ do gate ao GND) |
-| GPIO 26 | (opcional) 220 Ω → gate do MOSFET da ventoinha |
+| GPIO 26 | 220 Ω → gate do MOSFET da ventoinha |
 | GPIO 2 | LED de alarme (já existe na placa) |
 
 Do lado da potência: **+12 V → resistor de potência → dreno do MOSFET**, e o source do MOSFET
@@ -78,9 +81,22 @@ vai ao GND. A ventoinha segue o mesmo esquema, com o diodo 1N4007 em paralelo co
 5. Abra o **Monitor Serial a 115200**. Ele mostra cada leitura e cada decisão.
 
 ### Versão embarcada (`esp32_cep_embarcado`)
-Não precisa configurar nada. O ESP32 cria a rede **CEP-Estufa** (senha `cep12345`): conecte
-o celular nela e abra **http://192.168.4.1**. Na página estão a fase, a temperatura, o PWM,
-os limites calibrados, o gráfico das médias e o botão **Recalibrar**.
+No início do sketch, preencha `REDE` e `SENHA` com o **roteador do celular** e troque o
+`CODIGO_ACOES`. Ao ligar, o Monitor Serial mostra o IP do ESP32 e o comando do túnel.
+
+A página tem:
+- a **leitura do sensor** (temperatura) e o gráfico da carta X-barra com os limites;
+- os **botões que agem na planta**:
+  - **Ligar ventoinha:** esfria a estufa. A carta sinaliza e o aquecedor compensa.
+  - **Parada de emergência:** desliga o aquecedor e pausa o CEP.
+  - **Recalibrar:** começa uma nova calibração.
+
+Os botões pedem o código uma vez: a página fica pública na internet e só quem tem o código
+age na planta.
+
+Se o ESP32 não conseguir entrar na rede, ele cria a rede própria **CEP-Estufa** (senha
+`cep12345`), com a página em `http://192.168.4.1`. Isso serve só para testes de bancada,
+porque a avaliação exige acesso remoto.
 
 ### Versão remota (`esp32_estufa_remoto`)
 1. No PC, na pasta do projeto: `python servidor.py`. Ele mostra o endereço que vai no firmware:
@@ -94,7 +110,42 @@ os limites calibrados, o gráfico das médias e o botão **Recalibrar**.
    O PDF traz a calibração, o acompanhamento com a carta, o gráfico da malha (média e PWM)
    e a tabela de cada ajuste.
 
-## 5. Testar sem o hardware
+## 5. Acesso remoto (Projeto I)
+
+A entrega pede que o professor acesse o site **pela internet**, sem cabo e sem entrar na rede
+local. O servidor HTTP continua sendo o do ESP32. Um **túnel da Cloudflare** cria um endereço
+público com HTTPS (`https://algo.trycloudflare.com`) e repassa cada acesso ao IP do ESP32.
+O serviço é gratuito e não precisa de conta.
+
+```
+ celular do professor (4G) ──HTTPS──► Cloudflare ──túnel──► cloudflared ──HTTP──► ESP32 (servidor)
+```
+
+O ESP32 entra na internet pelo **roteador do celular**, e o `cloudflared` roda num aparelho
+ligado ao mesmo roteador. Escolha um dos dois:
+
+**A) No próprio celular Android (sem PC)**
+1. Instale o **Termux** pelo F-Droid. A versão da Play Store está desatualizada.
+2. No Termux: `pkg update && pkg install cloudflared`
+3. Ative o roteador do celular e ligue o ESP32. O IP aparece no Monitor Serial e na lista de
+   aparelhos conectados ao roteador.
+4. No Termux: `cloudflared tunnel --url http://IP_DO_ESP32`
+5. Depois de uns 10 segundos aparece `https://....trycloudflare.com`. Esse é o link para o professor.
+6. Deixe o Termux aberto. Se o Android fechá-lo, desative a otimização de bateria do Termux.
+
+**B) No notebook (Windows), ligado ao roteador do celular**
+1. `winget install --id Cloudflare.cloudflared` e feche e abra o terminal.
+2. `cloudflared tunnel --url http://IP_DO_ESP32`
+3. Copie o endereço `https://....trycloudflare.com` que aparecer.
+
+**Antes da apresentação:**
+- Teste o link no seu celular **com o WiFi desligado**, só no 4G. Se abrir, é acesso remoto de verdade.
+- O endereço muda a cada vez que o túnel é iniciado. Inicie o túnel na sala e mande o link na hora.
+- Confirme com o professor se o túnel é aceito. Ele cumpre o "acesso remoto sem rede local"
+  para quem acessa, mas o ESP32 continua precisando de um WiFi com internet. A alternativa sem
+  túnel é redirecionar uma porta num roteador próprio, o que não dá para fazer na rede da UnB.
+
+## 6. Testar sem o hardware
 
 O simulador faz o papel do ESP32, com uma estufa virtual (modelo de 1ª ordem com ruído):
 
@@ -106,7 +157,7 @@ python ferramentas/simulador_esp32.py       (terminal 2)
 No subgrupo 100, a "porta abre": o ambiente esfria 4 °C, a carta sinaliza e o servidor aumenta
 o PWM até a estufa voltar ao nível calibrado. Acompanhe tudo pelo painel em `http://localhost:8000`.
 
-## 6. Ajustar ao seu hardware
+## 7. Ajustar ao seu hardware
 
 Os padrões (`ganho` 10 e `espera` 8) foram ajustados para a estufa simulada. Numa caixa real,
 meça uma vez:
@@ -120,19 +171,21 @@ meça uma vez:
 Exemplo: `python servidor.py --ganho 15 --espera 24`. Na versão embarcada, os mesmos valores
 ficam na `Configuracao`, em `cep_embarcado.h`.
 
-## 7. Roteiro da demonstração (cerca de 10 min)
+## 8. Roteiro da demonstração (cerca de 10 min)
 
-1. Mostrar o hardware e o painel (o do servidor ou o do ESP32 no celular).
+1. Mostrar o hardware e mandar o link do túnel para o professor abrir no celular dele.
+   Ele vê a leitura do sensor ao vivo.
 2. **Aquecimento:** o PI leva a estufa a 35 °C. Explicar por que a calibração espera o processo parar.
 3. **Calibração:** os limites aparecem no painel. Relacionar com a Fase I do software (pontos retirados, limites revisados).
 4. **Acompanhamento sem perturbação:** o PWM não muda. Explicar que não se ajusta sem sinal.
-5. **Perturbação:** abrir a tampa, ligar a ventoinha ou encostar um gelo perto do sensor. A
-   carta sinaliza (regra 1, 2, 3, 4 ou tendência), o painel registra o ajuste e a temperatura volta.
+5. **Perturbação pelo site:** o professor aperta **Ligar ventoinha**, uma ação real na planta.
+   A carta sinaliza (regra 1, 2, 3, 4 ou tendência), o PWM do aquecedor sobe e a temperatura
+   volta. Depois, **Parada de emergência** mostra o aquecedor desligando na hora.
 6. **Relatório:** gerar o PDF e mostrar a carta do acompanhamento e o gráfico da malha.
 7. Comparar as duas versões: no MCU tudo é local e rápido; no servidor externo o histórico fica
    guardado, há relatório completo e vários ESP32 poderiam mandar dados para o mesmo servidor.
 
-## 8. Limitações para comentar
+## 9. Limitações para comentar
 
 - Temperatura é um processo lento e **autocorrelacionado**: leituras seguidas são parecidas, então a
   amplitude dentro do subgrupo subestima a variação entre subgrupos e os limites ficam estreitos.
