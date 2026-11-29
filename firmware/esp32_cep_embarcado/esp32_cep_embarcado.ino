@@ -3,8 +3,12 @@
 //
 // O ESP32 mede a temperatura (DS18B20), roda a carta X-barra e R (cep_embarcado.h:
 // aquecimento com PI, calibração com revisão dos limites, regras 1 a 4 e tendência) e
-// ajusta o PWM do aquecedor sozinho. Ele também serve uma página web com o estado e o
-// gráfico: conecte o celular na rede "CEP-Estufa" e abra http://192.168.4.1
+// ajusta o PWM do aquecedor sozinho. Ele também serve uma página web com a leitura do
+// sensor, o gráfico da carta e botões que agem na planta (ventoinha e parada de emergência).
+//
+// Acesso remoto: o ESP32 entra na internet pelo roteador do celular e um túnel HTTPS
+// (Cloudflare) publica a página dele num endereço https://...trycloudflare.com, que abre de
+// qualquer lugar. Passo a passo em docs/HARDWARE.md, seção "Acesso remoto".
 //
 // Bibliotecas (Arduino IDE > Gerenciador de Bibliotecas):
 //   OneWire (Paul Stoffregen), DallasTemperature (Miles Burton), ArduinoJson 7 (Benoit Blanchon)
@@ -26,13 +30,16 @@
 #include "cep_embarcado.h"
 
 // ---------------- CONFIGURE AQUI ----------------
-// Por padrão o ESP32 cria a própria rede (ponto de acesso) e a página fica em http://192.168.4.1
+// Rede com internet (o roteador do celular). O IP do ESP32 aparece no Monitor Serial.
+const char* REDE = "NOME_DO_ROTEADOR_DO_CELULAR";
+const char* SENHA = "SENHA_DO_ROTEADOR";
+// Se não conseguir entrar na rede, o ESP32 cria a própria rede (só para testes de bancada):
+// conecte-se a ela e abra http://192.168.4.1
 const char* AP_NOME = "CEP-Estufa";
 const char* AP_SENHA = "cep12345";       // mínimo de 8 caracteres
-// Para usar a rede da sala, troque para true e preencha: o IP aparece no Monitor Serial.
-const bool USAR_REDE_EXISTENTE = false;
-const char* REDE = "NOME_DA_REDE";
-const char* SENHA = "SENHA_DA_REDE";
+// Código pedido pela página antes de qualquer ação na planta. A página fica pública pelo
+// túnel, então só quem souber o código liga a ventoinha ou para o aquecedor.
+const char* CODIGO_ACOES = "2026";
 
 const unsigned long INTERVALO_MS = 1000; // uma leitura por segundo
 const float TEMP_MAXIMA = 45.0;          // corte de segurança, em °C
@@ -41,7 +48,7 @@ const int PINO_SENSOR = 4;
 const int PINO_AQUECEDOR = 25;
 const int PINO_COOLER = 26;
 const int PINO_ALARME = 2;
-const int PWM_COOLER = 0;
+const int PWM_VENTOINHA = 255;           // velocidade da ventoinha quando ligada pelo site
 const int PWM_FREQ = 1000;
 const int PWM_BITS = 8;
 const int CANAL_AQUECEDOR = 0, CANAL_COOLER = 1;   // usados só no pacote esp32 2.x
@@ -59,6 +66,8 @@ float ultimaLeitura = NAN;
 bool falhaSensor = false;
 bool conversaoPendente = false;
 unsigned long ultimoTick = 0;
+bool ventoinhaLigada = false;            // ação na planta: perturbação que a carta deve detectar
+bool parada = false;                     // ação na planta: parada de emergência do aquecedor
 
 void configurarPwm(int pino, int canal) {
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -91,24 +100,39 @@ body{margin:0;padding:16px;background:var(--f);color:var(--t);font:15px/1.4 syst
 main{max-width:900px;margin:auto}h1{font-size:19px;margin:0 0 12px}
 .g{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
 .k{background:var(--c);border:1px solid var(--b);border-radius:10px;padding:10px}
-.r{color:var(--m);font-size:12px}.v{font-size:20px;font-weight:600}
+.r{color:var(--m);font-size:12px}.v{font-size:20px;font-weight:600;overflow-wrap:break-word;hyphens:auto}
 #e{margin:12px 0;padding:10px;border-radius:8px;background:var(--c);border-left:5px solid var(--g)}
 #e.al{border-color:var(--v)}svg{width:100%;height:auto}polyline{fill:none;stroke:var(--a);stroke-width:2}
 .lim{stroke:var(--v);stroke-dasharray:6 4}.lc{stroke:var(--m)}text{fill:var(--m);font-size:11px}
-button{margin-top:12px;padding:8px 14px;border-radius:8px;border:1px solid var(--b);background:var(--c);color:var(--t)}
+button{padding:10px 14px;border-radius:8px;border:1px solid var(--b);background:var(--c);color:var(--t);font:inherit;cursor:pointer}
+button.on{background:var(--a);border-color:var(--a);color:#fff}button.stop.on{background:var(--v);border-color:var(--v)}
+.acoes{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}h2{font-size:16px;margin:16px 0 6px}
 </style></head><body><main><h1>CEP embarcado no ESP32 · estufa</h1>
 <div class="g">
+<div class="k"><div class="r">Temperatura (sensor)</div><div class="v" id="temp">–</div></div>
 <div class="k"><div class="r">Fase</div><div class="v" id="fase">–</div></div>
-<div class="k"><div class="r">Temperatura</div><div class="v" id="temp">–</div></div>
 <div class="k"><div class="r">Última média</div><div class="v" id="media">–</div></div>
-<div class="k"><div class="r">PWM</div><div class="v" id="pwm">–</div></div>
+<div class="k"><div class="r">PWM do aquecedor</div><div class="v" id="pwm">–</div></div>
 <div class="k"><div class="r">Subgrupos / ajustes</div><div class="v" id="cont">–</div></div></div>
 <div id="e">Carregando...</div>
 <div class="k"><div class="r" id="lim">Limites ainda não calibrados</div><svg id="graf" viewBox="0 0 640 220"></svg></div>
-<button onclick="fetch('/recalibrar',{method:'POST'}).then(atualizar)">Recalibrar (mantém o aquecimento)</button>
-<p class="r">Atualiza a cada 2 s · JSON em <a href="/dados">/dados</a></p></main>
+<h2>Ações na planta</h2>
+<div class="k"><div class="acoes">
+<button id="bv" onclick="agir('/ventoinha','ligar',!estado.ventoinha)">Ventoinha</button>
+<button id="bp" class="stop" onclick="agir('/parada','ativar',!estado.parada)">Parada de emergência</button>
+<button onclick="agir('/recalibrar')">Recalibrar</button></div>
+<div class="r" id="ra" style="margin-top:8px">A ventoinha esfria a estufa: a carta deve sinalizar e o aquecedor compensar.</div></div>
+<p class="r">Atualiza a cada 2 s · JSON em <a href="/dados">/dados</a> · servidor HTTP rodando no ESP32</p></main>
 <script>
 const F={aquecimento:'Aquecimento',calibracao:'Calibração',acompanhamento:'Acompanhamento'};
+let estado={ventoinha:false,parada:false},codigo=sessionStorage.getItem('codigo')||'';
+function agir(rota,campo,valor){
+ if(!codigo){codigo=prompt('Código para agir na planta:')||'';if(!codigo)return}
+ const p=new URLSearchParams({codigo});if(campo)p.set(campo,valor?'1':'0');
+ fetch(rota,{method:'POST',body:p}).then(r=>r.json().then(j=>{
+  if(r.status==403){codigo='';sessionStorage.removeItem('codigo')}else sessionStorage.setItem('codigo',codigo);
+  document.getElementById('ra').textContent=j.mensagem;atualizar()}))
+ .catch(()=>{document.getElementById('ra').textContent='Sem resposta do ESP32.'})}
 const fx=(v,c=2)=>v==null?'–':Number(v).toFixed(c).replace('.',',');
 function desenhar(d){const h=d.historico,L=d.limites,s=document.getElementById('graf');
  if(h.length<2){s.innerHTML='';return}
@@ -127,7 +151,11 @@ function atualizar(){fetch('/dados').then(r=>r.json()).then(d=>{
  const L=d.limites;document.getElementById('lim').textContent=L.calibrado?
   `X-barra: LIC ${fx(L.lic)} · LC ${fx(L.lc)} · LSC ${fx(L.lsc)} °C · R: LSC ${fx(L.rlsc)} · retirados ${L.retirados}`:
   'Limites ainda não calibrados';
- const e=document.getElementById('e');e.className=d.ultima.alarme?'al':'';e.textContent=d.mensagem;desenhar(d)})
+ estado={ventoinha:d.ventoinha,parada:d.parada};
+ const bv=document.getElementById('bv'),bp=document.getElementById('bp');
+ bv.className=d.ventoinha?'on':'';bv.textContent=d.ventoinha?'Desligar ventoinha':'Ligar ventoinha';
+ bp.className='stop'+(d.parada?' on':'');bp.textContent=d.parada?'Retomar aquecimento':'Parada de emergência';
+ const e=document.getElementById('e');e.className=d.ultima.alarme||d.parada?'al':'';e.textContent=d.mensagem;desenhar(d)})
  .catch(()=>{document.getElementById('e').textContent='Sem resposta do ESP32...'})}
 atualizar();setInterval(atualizar,2000);
 </script></body></html>)html";
@@ -135,6 +163,7 @@ atualizar();setInterval(atualizar,2000);
 String mensagem() {
   const cep::Decisao& d = malha.ultima;
   if (falhaSensor) return "Falha no sensor: aquecedor desligado. Confira o DS18B20.";
+  if (parada) return "Parada de emergência acionada pelo site: aquecedor desligado e CEP em pausa.";
   if (d.numero == 0) return "Aguardando o primeiro subgrupo...";
   if (malha.fase == cep::ACOMPANHAMENTO && d.fase == cep::CALIBRACAO)
     return d.alarme ? "Calibração concluída, mas ainda restam pontos fora: confira o processo."
@@ -177,6 +206,8 @@ void enviarDados() {
   doc["lse"] = configuracao.lse;
   doc["lie"] = configuracao.lie;
   doc["mensagem"] = mensagem();
+  doc["ventoinha"] = ventoinhaLigada;
+  doc["parada"] = parada;
   JsonObject u = doc["ultima"].to<JsonObject>();
   u["numero"] = malha.ultima.numero;
   u["media"] = malha.ultima.media;
@@ -202,19 +233,36 @@ void enviarDados() {
   servidor.send(200, "application/json", corpo);
 }
 
+// Responde a uma ação vinda da página; devolve false (e já responde 403) se o código estiver errado.
+bool codigoValido() {
+  if (servidor.arg("codigo") == CODIGO_ACOES) return true;
+  servidor.send(403, "application/json", "{\"ok\":false,\"mensagem\":\"Código incorreto.\"}");
+  return false;
+}
+
+void responderAcao(const char* mensagemAcao) {
+  Serial.printf("Ação pelo site: %s\n", mensagemAcao);
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["mensagem"] = mensagemAcao;
+  String corpo;
+  serializeJson(doc, corpo);
+  servidor.send(200, "application/json", corpo);
+}
+
 void iniciarRede() {
-  if (USAR_REDE_EXISTENTE) {
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(REDE, SENHA);
-    Serial.printf("Conectando a %s", REDE);
-    unsigned long inicio = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - inicio < 20000) { delay(300); Serial.print("."); }
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.printf("\nPágina: http://%s\n", WiFi.localIP().toString().c_str());
-      return;
-    }
-    Serial.println("\nNão conectou; criando a rede própria do ESP32.");
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(REDE, SENHA);
+  Serial.printf("Conectando a %s", REDE);
+  unsigned long inicio = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - inicio < 20000) { delay(300); Serial.print("."); }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("\nConectado. IP do ESP32: %s\n", WiFi.localIP().toString().c_str());
+    Serial.printf("Para o acesso remoto: cloudflared tunnel --url http://%s\n", WiFi.localIP().toString().c_str());
+    return;
   }
+  Serial.println("\nNão conectou; criando a rede própria do ESP32 (só para testes de bancada).");
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_NOME, AP_SENHA);
   Serial.printf("Rede %s (senha %s). Página: http://%s\n", AP_NOME, AP_SENHA, WiFi.softAPIP().toString().c_str());
@@ -226,7 +274,7 @@ void setup() {
   pinMode(PINO_ALARME, OUTPUT);
   configurarPwm(PINO_AQUECEDOR, CANAL_AQUECEDOR);
   configurarPwm(PINO_COOLER, CANAL_COOLER);
-  escreverPwm(PINO_COOLER, CANAL_COOLER, PWM_COOLER);
+  escreverPwm(PINO_COOLER, CANAL_COOLER, 0);
   escreverPwm(PINO_AQUECEDOR, CANAL_AQUECEDOR, malha.pwm);
 
   sensores.begin();
@@ -238,9 +286,24 @@ void setup() {
   servidor.on("/", HTTP_GET, []() { servidor.send_P(200, "text/html; charset=utf-8", PAGINA); });
   servidor.on("/dados", HTTP_GET, enviarDados);
   servidor.on("/recalibrar", HTTP_POST, []() {
+    if (!codigoValido()) return;
     malha.recalibrar();
     lidas = 0;
-    servidor.send(200, "application/json", "{\"ok\":true}");
+    responderAcao("Recalibrando: os próximos subgrupos formam novos limites.");
+  });
+  servidor.on("/ventoinha", HTTP_POST, []() {
+    if (!codigoValido()) return;
+    ventoinhaLigada = servidor.arg("ligar") == "1";
+    escreverPwm(PINO_COOLER, CANAL_COOLER, ventoinhaLigada ? PWM_VENTOINHA : 0);
+    responderAcao(ventoinhaLigada ? "Ventoinha ligada: a estufa vai esfriar e a carta deve sinalizar."
+                                  : "Ventoinha desligada.");
+  });
+  servidor.on("/parada", HTTP_POST, []() {
+    if (!codigoValido()) return;
+    parada = servidor.arg("ativar") == "1";
+    lidas = 0;
+    if (parada) escreverPwm(PINO_AQUECEDOR, CANAL_AQUECEDOR, 0);
+    responderAcao(parada ? "Parada de emergência: aquecedor desligado." : "Aquecimento retomado pelo CEP.");
   });
   servidor.onNotFound([]() { servidor.send(404, "text/plain", "Use / ou /dados"); });
   servidor.begin();
@@ -248,6 +311,12 @@ void setup() {
 
 void loop() {
   servidor.handleClient();
+  static unsigned long ultimaChecagemWiFi = 0;
+  if (WiFi.getMode() == WIFI_STA && WiFi.status() != WL_CONNECTED && millis() - ultimaChecagemWiFi > 10000) {
+    ultimaChecagemWiFi = millis();
+    Serial.println("WiFi caiu; reconectando...");
+    WiFi.reconnect();
+  }
   unsigned long agora = millis();
   if (agora - ultimoTick < INTERVALO_MS) return;
   ultimoTick = agora;
@@ -268,6 +337,11 @@ void loop() {
   }
   falhaSensor = false;
   ultimaLeitura = t;
+  if (parada) {                             // parada pelo site: mede, mas não aquece nem alimenta a carta
+    escreverPwm(PINO_AQUECEDOR, CANAL_AQUECEDOR, 0);
+    digitalWrite(PINO_ALARME, HIGH);
+    return;
+  }
   if (t > TEMP_MAXIMA) {                    // segurança independente do CEP
     escreverPwm(PINO_AQUECEDOR, CANAL_AQUECEDOR, 0);
     digitalWrite(PINO_ALARME, HIGH);

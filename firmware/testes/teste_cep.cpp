@@ -4,7 +4,11 @@
 // Modos (pela entrada padrão):
 //   cal <n> <m>  seguido de m linhas com n medições  -> imprime os limites calibrados
 //   sim <subgrupos> <perturbacao> <queda>            -> malha fechada com uma estufa simulada
+//   mon <n> <m>  seguido de m linhas com n medições  -> monitoramento (MonitorCEP): uma linha
+//                por subgrupo "numero fase acao regra" e, no fim, os limites da calibração.
+//                Uma linha "R" antes de um subgrupo pede uma recalibração (botão do site).
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <random>
 #include "../esp32_cep_embarcado/cep_embarcado.h"
@@ -12,6 +16,32 @@
 int main() {
   char modo[8];
   if (scanf("%7s", modo) != 1) return 2;
+  if (modo[0] == 'm') {
+    int n, m;
+    if (scanf("%d %d", &n, &m) != 2) return 2;
+    cep::ConfiguracaoMonitor c;
+    c.n = n;
+    cep::MonitorCEP monitor(c);
+    float valores[cep::N_MAX];
+    char token[32];
+    for (int i = 0; i < m; i++) {
+      for (int j = 0; j < n; j++) {
+        if (scanf("%31s", token) != 1) return 2;
+        if (j == 0 && token[0] == 'R') {         // recalibração pedida antes deste subgrupo
+          monitor.recalibrar();
+          if (scanf("%31s", token) != 1) return 2;
+        }
+        valores[j] = strtof(token, nullptr);
+      }
+      cep::Decisao d;
+      if (!monitor.receber(valores, d)) return 3;
+      printf("%d %s %s %c\n", d.numero, cep::nomeFase(d.fase), cep::nomeAcao(d.acao), d.regra);
+    }
+    const cep::Limites& L = monitor.lim;
+    printf("LIM %.6f %.6f %.6f %.6f %.6f %d %d %d %d\n", L.lic, L.lc, L.lsc, L.rlc, L.rlsc, L.retirados,
+           monitor.alertas, monitor.alarmes, monitor.faltamCalibrar());
+    return 0;
+  }
   if (modo[0] == 'c') {
     int n, m;
     if (scanf("%d %d", &n, &m) != 2) return 2;

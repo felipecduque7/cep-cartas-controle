@@ -2,8 +2,9 @@
 // CEP REMOTO em malha fechada – estufa com ESP32
 //
 // O ESP32 mede a temperatura (DS18B20), junta N leituras num subgrupo e envia ao
-// servidor (servidor.py) por WiFi/HTTP. O servidor roda o CEP (carta X-barra e R) e
-// responde com o PWM do aquecedor e se há alarme. O ESP32 aplica a resposta: malha fechada.
+// servidor (servidor.py, rodando no Raspberry Pi) por WiFi/HTTP. O servidor roda o CEP
+// (carta X-barra e R) e responde com o PWM do aquecedor, se há alarme e os comandos pedidos
+// pelo site (ventoinha e parada de emergência). O ESP32 aplica a resposta: malha fechada.
 //
 // Segurança local: se a temperatura passar de TEMP_MAXIMA, ou o sensor falhar, o
 // aquecedor desliga na hora, sem esperar o servidor. Se o servidor ficar fora do ar,
@@ -30,6 +31,7 @@
 const char* WIFI_SSID = "NOME_DA_REDE";
 const char* WIFI_SENHA = "SENHA_DA_REDE";
 // O servidor.py mostra este endereço quando é iniciado ("No firmware do ESP32: ...").
+// O ESP32 e o Raspberry Pi ficam no mesmo roteador do celular (a rede SBC-MCU).
 const char* SERVIDOR = "http://192.168.0.10:8000/medicoes";
 const char* DISPOSITIVO = "esp32-estufa";
 
@@ -43,7 +45,7 @@ const int PINO_SENSOR = 4;               // DS18B20 (dados), com resistor de 4,7
 const int PINO_AQUECEDOR = 25;           // gate do MOSFET do aquecedor
 const int PINO_COOLER = 26;              // transistor do cooler (opcional)
 const int PINO_ALARME = 2;               // LED da placa (ou LED/buzzer externo)
-const int PWM_COOLER = 0;                // 0 = desligado; ~120 deixa o ar circulando
+const int PWM_VENTOINHA = 255;           // velocidade da ventoinha quando o site manda ligar
 const int PWM_FREQ = 1000;               // Hz
 const int PWM_BITS = 8;                  // PWM de 0 a 255 (igual ao servidor)
 const int CANAL_AQUECEDOR = 0, CANAL_COOLER = 1;   // usados só no pacote esp32 2.x
@@ -56,6 +58,7 @@ float subgrupo[N];
 int lidas = 0;
 int pwmAtual = 128;
 bool alarme = false;
+bool ventoinhaLigada = false;
 int falhas = 0;
 bool conversaoPendente = false;
 unsigned long ultimoTick = 0;
@@ -138,8 +141,20 @@ bool enviarSubgrupo() {
   const char* fase = resposta["fase"] | "?";
   const char* acao = resposta["acao"] | "?";
   const char* motivo = resposta["motivo"] | "";
+  bool ventoinha = resposta["ventoinha"] | false;
+  bool parada = resposta["parada"] | false;
+  if (parada) {                            // parada de emergência pedida pelo site
+    pwm = 0;
+    alarme = true;
+  }
   aplicarAquecedor(pwm);
-  Serial.printf("[%s] %s -> PWM %d%s | %s\n", fase, acao, pwmAtual, alarme ? " ALARME" : "", motivo);
+  if (ventoinha != ventoinhaLigada) {
+    ventoinhaLigada = ventoinha;
+    escreverPwm(PINO_COOLER, CANAL_COOLER, ventoinhaLigada ? PWM_VENTOINHA : 0);
+    Serial.printf("Ventoinha %s pelo site.\n", ventoinhaLigada ? "ligada" : "desligada");
+  }
+  Serial.printf("[%s] %s -> PWM %d%s | %s\n", parada ? "parada" : fase, acao, pwmAtual, alarme ? " ALARME" : "",
+                motivo);
   return true;
 }
 
@@ -156,7 +171,7 @@ void setup() {
   pinMode(PINO_ALARME, OUTPUT);
   configurarPwm(PINO_AQUECEDOR, CANAL_AQUECEDOR);
   configurarPwm(PINO_COOLER, CANAL_COOLER);
-  escreverPwm(PINO_COOLER, CANAL_COOLER, PWM_COOLER);
+  escreverPwm(PINO_COOLER, CANAL_COOLER, 0);
   aplicarAquecedor(pwmAtual);
 
   sensores.begin();
