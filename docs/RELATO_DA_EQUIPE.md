@@ -57,58 +57,51 @@ Realizar a avaliação em aula com o software.
 
 
 
-Projetos I e II: CEP remoto com o Cardputer e o celular
-===
+# \## 7\\. Projetos I e II: CEP remoto com o Cardputer e o celular
 
+# 
 
+# Nos projetos, o objetivo passou a ser medir ao vivo e permitir o acesso de longe. Usei o M5Stack Cardputer ADV, que meu pai comprou e me deu, e o meu celular Android, sem nenhuma outra peça. A variável escolhida foi o ruído ambiente, medido pelo microfone do Cardputer. Cada leitura é o nível sonoro de 1 segundo, em dB relativo (não é um decibelímetro calibrado), e cada subgrupo junta 5 leituras. Os limites das cartas X-barra e R são calculados numa calibração de 20 subgrupos, com retirada dos pontos fora e revisão dos limites. Depois, as regras de Western Electric indicam quando o processo sai de controle.
 
-Nos projetos, o objetivo passou a ser medir ao vivo e permitir o acesso de longe. Usei o M5Stack Cardputer ADV, que meu pai comprou e me deu, e o meu celular Android, sem nenhuma outra peça. A variável escolhida foi o ruído ambiente, medido pelo microfone do Cardputer. Cada leitura é o nível sonoro de 1 segundo, em dB relativo (não é um decibelímetro calibrado), e cada subgrupo junta 5 leituras. Os limites das cartas X-barra e R são calculados numa calibração de 20 subgrupos, com retirada dos pontos fora e revisão dos limites. Depois, as regras de Western Electric indicam quando o processo sai de controle.
+# 
 
+# \*\*Projeto II (CEP no SBC):\*\*
 
+# \- o Cardputer mede o ruído e envia os subgrupos ao celular;
 
-Projeto II (CEP no SBC):
+# \- o celular faz o papel do SBC: roda o servidor no Termux, com o CEP completo, o site em tempo real e o relatório em PDF;
 
+# \- o celular também é o roteador WiFi entre os dois e abre um túnel da Cloudflare, que gera o link de acesso remoto;
 
+# \- no alarme, a tela do Cardputer fica vermelha e ele apita;
 
-o Cardputer mede o ruído e envia os subgrupos ao celular;
+# \- pelo site, dá para tocar um aviso sonoro, silenciar alarmes, pausar a medição e recalibrar.
 
-o celular faz o papel do SBC: roda o servidor no Termux, com o CEP completo, o site em tempo real e o relatório em PDF;
+# 
 
-o celular também é o roteador WiFi entre os dois e abre um túnel da Cloudflare, que gera o link de acesso remoto;
+# \*\*Projeto I (servidor no MCU):\*\* o próprio Cardputer é o servidor. Ele mede, calcula o CEP e serve o site com a leitura do sensor, as cartas e os botões. O celular só faz o roteador e o túnel. A lógica do CEP foi reescrita em C++ para rodar no Cardputer, e os testes automáticos confirmam que ela classifica cada subgrupo igual à versão em Python.
 
-no alarme, a tela do Cardputer fica vermelha e ele apita;
+# 
 
-pelo site, dá para tocar um aviso sonoro, silenciar alarmes, pausar a medição e recalibrar.
+# \*\*Dificuldades:\*\*
 
+# \- Com leituras curtas, de 100 ms, os limites ficavam estreitos demais para o ruído normal de uma sala e geravam alarmes falsos. A solução foi usar leituras de 1 segundo.
 
+# \- O microfone e o alto-falante do Cardputer não funcionam ao mesmo tempo, então o código alterna entre os dois a cada bipe.
 
-Projeto I (servidor no MCU): o próprio Cardputer é o servidor. Ele mede, calcula o CEP e serve o site com a leitura do sensor, as cartas e os botões. O celular só faz o roteador e o túnel. A lógica do CEP foi reescrita em C++ para rodar no Cardputer, e os testes automáticos confirmam que ela classifica cada subgrupo igual à versão em Python.
+# \- Pensei em aplicar um filtro de Kalman, mas, ao suavizar as leituras, ele diminui a amplitude dos subgrupos e deixa as leituras dependentes umas das outras, o que distorce a carta R. Por isso mantive o CEP nos dados brutos.
 
+# 
 
+# \*\*Limitações:\*\*
 
-Dificuldades:
+# \- o celular precisa de configurações específicas: roteador em 2,4 GHz e Termux sem restrição de bateria e de processos;
 
+# \- o link de acesso muda a cada vez que o túnel é aberto;
 
+# \- o nível em dB é relativo ao microfone.
 
-Com leituras curtas, de 100 ms, os limites ficavam estreitos demais para o ruído normal de uma sala e geravam alarmes falsos. A solução foi usar leituras de 1 segundo.
+# 
 
-O microfone e o alto-falante do Cardputer não funcionam ao mesmo tempo, então o código alterna entre os dois a cada bipe.
-
-Pensei em aplicar um filtro de Kalman, mas, ao suavizar as leituras, ele diminui a amplitude dos subgrupos e deixa as leituras dependentes umas das outras, o que distorce a carta R. Por isso mantive o CEP nos dados brutos.
-
-
-
-Limitações:
-
-
-
-o celular precisa de configurações específicas: roteador em 2,4 GHz e Termux sem restrição de bateria e de processos;
-
-o link de acesso muda a cada vez que o túnel é aberto;
-
-o nível em dB é relativo ao microfone.
-
-
-
-Assim como no software da prova, desenvolvi os projetos junto com um assistente de IA, que me ajudou nos testes e também nas correções das falhas.
+# Assim como no software da prova, desenvolvi os projetos junto com um assistente de IA, que me ajudou nos testes e também nas correções das falhas.
 
