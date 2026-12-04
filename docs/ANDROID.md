@@ -16,10 +16,6 @@ Esta montagem não precisa de nenhuma peça além do **M5Stack Cardputer** e de 
             └──────────── roteador do próprio celular (rede SBC-MCU) ─────────────┘
 ```
 
-> **Confirme com o professor** que o celular conta como SBC ("RASP, similares"). Por dentro, é
-> um computador Linux ARM, como o Raspberry Pi. Se ele não aceitar, o mesmo servidor roda
-> num Raspberry Pi sem mudar nada ([RASPBERRY.md](RASPBERRY.md)).
-
 ## Como cada requisito é atendido
 
 | Requisito | Onde está |

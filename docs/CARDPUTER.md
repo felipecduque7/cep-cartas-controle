@@ -10,9 +10,6 @@ túnel que deixa o site do Cardputer acessível pela internet.
                                                              no celular-roteador            servidor web + CEP
 ```
 
-> **Confirme com o professor** que o túnel vale como "acesso remoto, sem rede local". O site e o
-> CEP rodam no Cardputer; o túnel só repassa os acessos de quem está fora da rede.
-
 ## Como cada requisito é atendido
 
 | Requisito | Onde está |

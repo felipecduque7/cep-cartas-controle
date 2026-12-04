@@ -413,20 +413,9 @@ O cálculo (`leitura`, `cartas`, `analise`, `deslocamento`...) não depende do m
 Por isso o `servidor.py` reaproveita o mesmo motor para receber as medições do ESP32 por HTTP
 e devolver a decisão (malha fechada).
 
-## 8. Pontos a confirmar com o professor
+## 8. Relato do Projeto
 
-- Formato dos dados nas cartas P, NP, C e U e dos arquivos de acompanhamento (os primeiros
-  testes foram feitos só com a carta X).
-- Seção 16.4 do Montgomery & Runger (4ª ed.): conforme a numeração, é a introdução aos gráficos
-  de controle ou os gráficos para medidas individuais; os dois assuntos estão cobertos.
-- Comprimento da corrida de tendência: o programa usa 6 pontos (o livro cita corridas de 8);
-  basta mudar `TENDENCIA_SEQUENCIA` em `cep/config.py`.
-- Controle por confiabilidade e por degradação e estimativa de parâmetros de f.d.p., que estão
-  na ementa, não fazem parte desta versão.
-
-## 9. Relato do Projeto
-
-O relato do que eu fez, decidi e aprendi está em
+O relato do que eu fiz, decidi e aprendi está em
 [`docs/RELATO_DA_EQUIPE.md`](docs/RELATO_DA_EQUIPE.md).
 
 ## 10. Licença
