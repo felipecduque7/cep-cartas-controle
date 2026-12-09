@@ -142,12 +142,13 @@ def test_copias_do_cep_embarcado_sao_identicas():
 
 @pytest.mark.parametrize("sketch", ["cardputer_cep_embarcado", "esp32_cep_embarcado"])
 def test_javascript_das_paginas_embarcadas_e_valido(sketch, tmp_path):
-    """O site embarcado fica num texto dentro do .ino; um erro de JavaScript só apareceria na placa."""
+    """O site embarcado fica num texto dentro do sketch (.ino ou pagina.h); um erro de JavaScript só apareceria na placa."""
     import re
     node = shutil.which("node")
     if not node:
         pytest.skip("node não encontrado")
-    fonte = (RAIZ / "firmware" / sketch / f"{sketch}.ino").read_text(encoding="utf-8")
+    pasta = RAIZ / "firmware" / sketch
+    fonte = "".join(f.read_text(encoding="utf-8") for f in sorted(pasta.glob("*.*")) if f.suffix in (".ino", ".h"))
     pagina = re.search(r'R"html\((.*)\)html"', fonte, re.S).group(1)
     script = re.search(r"<script>(.*)</script>", pagina, re.S).group(1)
     arquivo = tmp_path / "pagina.js"

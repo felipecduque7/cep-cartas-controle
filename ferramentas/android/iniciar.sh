@@ -17,7 +17,7 @@ trap 'kill $TUNEL 2>/dev/null; termux-wake-unlock 2>/dev/null' EXIT
 
 echo "Abrindo o túnel de acesso remoto..."
 for _ in $(seq 1 30); do
-  LINK="$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$LOG" | tail -n 1)"
+  LINK="$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$LOG" | grep -v '//api\.' | tail -n 1)"
   [ -n "$LINK" ] && break
   sleep 1
 done
